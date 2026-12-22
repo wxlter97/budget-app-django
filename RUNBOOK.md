@@ -2,7 +2,7 @@
 
 Complementa `DEPLOY.md` (que cubre el camino feliz de instalar/deployar).
 Esto es para cuando ya está en producción y algo anda mal. Servicio:
-`budget-api` (Cloud Run, `us-east1`) + Neon (Postgres) + Vercel (frontend web).
+`budget-api` (Cloud Run, `us-east1`) + Supabase (Postgres) + Cloudflare Pages (frontend web).
 
 ---
 
@@ -45,11 +45,8 @@ a más drástica:
    corriendo un Cloud Run Job puntual (mismo patrón que `budget-admin` en
    `DEPLOY.md` §2.3, cambiando el `--args`).
 2. **Si no es reversible** (borró una columna con datos, por ejemplo):
-   restaurar Neon a un punto en el tiempo anterior a la migración --
-   Neon dashboard → **Branches → Restore** (plan free retiene ~24h). Esto
-   pierde cualquier dato escrito después de ese punto, así que es el último
-   recurso, no el primero. Si ya pasaron más de 24 h, el camino es el
-   volcado diario a GCS: **§9**.
+   restaurar el volcado diario de GCS (**§9**). Pierde lo escrito después del
+   volcado, así que es el último recurso, no el primero.
 3. Siempre: revertí el código (Cloud Run, §1) ANTES de tocar la base, para
    que no siga escribiendo contra un esquema que ya no coincide.
 
@@ -114,7 +111,7 @@ producción) -- mínimo indispensable mientras tanto:
 ## 8. Ventana de mantenimiento de emergencia
 
 Para bajar el API a propósito unos minutos (p. ej. antes de una migración
-riesgosa o una restauración de Neon): variable de entorno `MAINTENANCE_MODE`
+riesgosa o una restauración de la base): variable de entorno `MAINTENANCE_MODE`
 (ver `apps/common/middleware.py`), no un flag en base de datos ni un botón
 en el admin -- así sigue funcionando aunque la base esté justo en el medio
 del problema.
@@ -138,11 +135,11 @@ El job diario (`run_daily_tasks`) termina con `manage.py backup_database`, que
 sube un volcado de `pg_dump --format=custom` a
 `gs://$GS_BUCKET_NAME/backups/db/budget-AAAAMMDD-HHMMSS.dump` y borra los de
 más de `DB_BACKUP_RETENTION_DAYS` días (30 por defecto, y nunca el último que
-queda). Es lo que cubre la ventana más allá de las ~24 h de historial de Neon.
+queda). Es el **único** respaldo: el plan gratis de Supabase no los incluye.
 
-Antes que nada: **si el problema pasó hace menos de 24 h, restaurar la rama en
-Neon es más rápido y no pierde nada** (§3.2). Lo de acá es para cuando eso ya
-no alcanza.
+Los volcados que borra la retención se pueden recuperar durante 7 días
+(*soft delete* del bucket): `gcloud storage ls --soft-deleted
+gs://$GS_BUCKET_NAME/backups/db/` y `gcloud storage restore`.
 
 ```bash
 # 1. Qué backups hay
@@ -155,39 +152,36 @@ gsutil cp gs://$GS_BUCKET_NAME/backups/db/budget-AAAAMMDD-HHMMSS.dump .
 pg_restore --list budget-AAAAMMDD-HHMMSS.dump | head -40
 ```
 
-**Restaurar nunca se hace encima de la base viva.** El orden es: crear una
-rama nueva en Neon (Branches → New branch, sale gratis y tarda segundos),
-restaurar ahí, mirar que los datos estén, y recién entonces apuntar
-`DATABASE_URL` a esa rama.
+**Restaurar nunca se hace encima de la base viva.** El orden es: crear una base
+nueva (otro proyecto de Supabase o un Postgres local), restaurar ahí, mirar que
+los datos estén, y recién entonces apuntar `DATABASE_URL` a ella.
 
 ```bash
-# 4. Restaurar sobre la rama nueva (URL del branch, no la de producción)
+# 4. Restaurar sobre la base nueva (su URL, no la de producción)
 pg_restore --no-owner --no-privileges --clean --if-exists \
-  --dbname "postgresql://...rama-nueva.../budget?sslmode=require" \
+  --dbname "postgresql://...base-nueva.../postgres?sslmode=require" \
   budget-AAAAMMDD-HHMMSS.dump
 
 # 5. Verificar antes de mover a nadie
-psql "postgresql://...rama-nueva.../budget?sslmode=require" \
+psql "postgresql://...base-nueva.../postgres?sslmode=require" \
   -c "select count(*) from transactions_transaction;"
 ```
 
 6. Poner `MAINTENANCE_MODE=True` (§8), cambiar `DATABASE_URL` del servicio a
-   la rama restaurada, sacar el mantenimiento.
+   la base restaurada, sacar el mantenimiento.
 
 Detalles que muerden:
-- El volcado se hace con `--no-owner --no-privileges` porque el rol de Neon no
-  es el mismo entre ramas; restaurar **sin** esas banderas llena la salida de
+- El volcado se hace con `--no-owner --no-privileges` porque el rol no es
+  el mismo entre bases; restaurar **sin** esas banderas llena la salida de
   errores de "role does not exist".
 - `--clean --if-exists` es lo que permite restaurar sobre una base que ya tiene
-  el esquema. Sobre una rama recién creada desde producción, eso es lo normal.
+  el esquema.
 - El volcado es de la noche anterior: **se pierde lo escrito desde entonces.**
-  Es el precio de llegar tarde, y la razón de que Neon sea siempre el primer
-  intento.
 - Si `pg_restore` se queja de versión, es el mismo problema que el de
   `pg_dump`: el cliente tiene que ser >= el servidor (ver Dockerfile).
 - El cliente del job es el `postgresql-client-N` que instala el Dockerfile
-  (`ARG PG_CLIENT_MAJOR`, hoy 18 porque Neon corre 18.6). Sale de PGDG porque
-  Debian trixie sólo trae el 17. **Cuando Neon suba de versión mayor, subir
+  (`ARG PG_CLIENT_MAJOR`, hoy 18; Supabase corre 17). Sale de PGDG porque
+  Debian trixie sólo trae el 17. **Si la base pasa de la 18, subir
   `PG_CLIENT_MAJOR` y redesplegar**; si no, el backup falla con `aborting
   because of server version mismatch`. Así estuvo roto hasta el 19-sep-2026,
   sin que nada avisara.
@@ -224,7 +218,7 @@ pg_restore --list /tmp/check.dump | grep -c 'TABLE DATA'
 
 Completar antes de que haga falta, no durante el incidente:
 - Acceso a GCP (`gcloud auth login` con la cuenta dueña del proyecto).
-- Acceso a Neon, Vercel, Wompi, Mailgun, Sentry (si ya existe).
+- Acceso a Supabase, Cloudflare, Wompi, Mailgun, Sentry (si ya existe).
 - Este archivo y `DEPLOY.md` en un lugar que se pueda abrir sin depender
   del propio `budget-api` estando caído (no confiar en que el repo esté
   siempre a mano si Cloud Run/GitHub tienen un corte simultáneo -- tenerlo

@@ -10,6 +10,17 @@ de la del frontend (`moneyapp`, que tiene su propio changelog).
 Para "qué falta"/planeamiento ver `ROADMAP.md`. Este archivo es sólo lo que
 ya se envió.
 
+## [1.12.1] - 2026-12-22
+
+### Seguridad
+- «Continuar con Google»: sin `GOOGLE_CLIENT_IDS` se rechaza todo en
+  producción. Antes se aceptaba un token de Google emitido para cualquier app.
+- Se quita Pillow: ningún modelo lo usa y tenía vulnerabilidades conocidas.
+
+### Cambiado
+- Un backup sin bucket configurado hace fallar el job diario y avisa a
+  Discord, en vez de terminar «con éxito» sin respaldar nada.
+
 ## [1.12.0] - 2026-10-16
 
 ### Agregado

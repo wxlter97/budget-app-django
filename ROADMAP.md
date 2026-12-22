@@ -1,6 +1,6 @@
 # Roadmap — de acá a producción, y después
 
-> Escrito el 18 sep 2026, actualizado el 22 sep 2026. Es el índice maestro: junta lo que falta para salir a producción de
+> Escrito el 18 sep 2026, actualizado el 22 dic 2026. Es el índice maestro: junta lo que falta para salir a producción de
 > verdad con las funciones nuevas que ya están diseñadas. Los detalles viven en los documentos
 > que cada punto referencia, no acá — este archivo es para saber **qué sigue y en qué orden**.
 >
@@ -15,6 +15,13 @@
 > - `moneyapp/docs/audit-tasks.md` — backlog de la auditoría de producto (36 de 38 cerrados).
 
 ## Dónde estamos hoy
+
+> **Al 22-dic-2026.** Hay dos usuarios y todo se usa como PWA. La **Fase 3 (nativo y tiendas)
+> queda en pausa**: no se paga Apple Developer sólo por eso. La base se migró de Neon a Supabase
+> el 23-oct-2026; donde este archivo diga Neon, es historia. Entre el 11-oct y el 22-dic el job
+> diario corrió sin `GS_BUCKET_NAME` ni las claves públicas de VAPID: no hubo backups ni push.
+> Ya está repuesto, y ahora un backup omitido hace fallar el job. Lo que sigue abierto (Sentry
+> del backend, IA, Umami, correos del banco) está en `CONFIG-PENDIENTE.md`.
 
 - El código de producto está al día: reembolsos, división entre personas, Personas, ahorro con
   interés, gamificación, insights de comportamiento, plan gratis restrictivo, recompensas de
@@ -48,11 +55,11 @@ corre las tareas diarias es tirar trabajo. Casi todo es 🧑.
 |---|---|---|---|
 | 0.1 | ~~**`GS_BUCKET_NAME`**~~ — **hecho**, el roadmap tenía texto viejo: verificado el 19-sep-2026 (`CONFIG-PENDIENTE.md`), el job `budget-cron` ya lo tiene y el backup sube a `backups/db/` | 🧑 ✅ | — |
 | 0.2 | ~~**Cloud Scheduler + Job `budget-cron`**~~ — confirmado hecho por vos (22-sep-2026); no verificable desde este sandbox | 🧑 ✅ | — |
-| 0.3 | ~~**Endpoint *pooled* de Neon** en `DATABASE_URL`~~ — **hecho** (verificado el 20-sep-2026): el host es `-pooler` y el servicio y el job tienen `DJANGO_DB_DISABLE_SERVER_SIDE_CURSORS=True` | 🧑 ✅ | — |
+| 0.3 | *(obsoleto: la base está en Supabase desde el 23-oct-2026)* ~~**Endpoint *pooled* de Neon** en `DATABASE_URL`~~ — **hecho** (verificado el 20-sep-2026): el host es `-pooler` y el servicio y el job tienen `DJANGO_DB_DISABLE_SERVER_SIDE_CURSORS=True` | 🧑 ✅ | — |
 | 0.4 | **`CACHE_URL`** con Redis de Upstash — **diferido por decisión** (20-sep-2026): el throttling en memoria cuenta bien con una sola instancia (`maxScale: 1`, verificado el 19-sep) y sólo se reinicia en cada deploy o arranque en frío. Reabrir el día que se suba el máximo de instancias. Ojo: con Redis la API pasa a depender de un servicio externo, porque el backend de Redis de Django no falla en abierto | 🧑 | 30 min |
 | 0.5 | ~~**Mover el front a Cloudflare Pages**~~ — **hecho** (20-sep-2026): proyecto de Pages `moneyapp-8jz`; `money.wxlter.dev` apunta por CNAME y la zona DNS no se movió del registrar. El despliegue de Vercel quedó pausado y su integración Git ya está desconectada (`DEPLOY.md` §3) | 🧑 ✅ | — |
 | 0.6 | ~~**Job `budget-migrate` + `RUN_MIGRATIONS=0`**~~ — **hecho** (20-sep-2026): el job existe, el servicio tiene `RUN_MIGRATIONS=0` y `deploy.yml` migra antes de mover el tráfico (`DEPLOY.md` §2.2). Regla que trae: nunca borrar ni renombrar una columna en el mismo release que deja de usarla | 🧑 ✅ | — |
-| 0.7 | ~~**Sentry** en los dos repos~~ — confirmado hecho por vos (22-sep-2026); no verificable desde este sandbox | 🧑 ✅ | — |
+| 0.7 | **Sentry en el backend** — se perdió el 11-oct-2026: el secreto `sentry-dsn` fue borrado y ni el servicio ni el job tienen `SENTRY_DSN`. El front sí lo tiene | 🧑 crea el secreto, 🤖 lo conecta | 10 min |
 | 0.8 | ~~**Backups**: `pg_dump` a GCS desde el job diario~~ — **hecho**: `manage.py backup_database` corre al final de `run_daily_tasks` y `RUNBOOK.md` §9 tiene la restauración. Se activa solo cuando exista el bucket de 0.1. Ojo: hasta el 19-sep-2026 no produjo ni un volcado, porque la imagen traía `pg_dump` 17 y Neon corre 18.6 (`server version mismatch`); arreglado instalando el cliente desde PGDG (`ARG PG_CLIENT_MAJOR` del Dockerfile) | 🤖 ✅ | — |
 | 0.9 | ~~**Ping de keepalive** del Scheduler~~ — **hecho** (20-sep-2026): job `budget-keepalive`, cada 5 min de 06:00 a 01:55 hora de El Salvador (elegido con el tráfico real: nada entre las 02h y las 05h). Sólo calienta Cloud Run; `/healthz/` no toca Neon | 🧑 ✅ | — |
 | 0.10 | ~~**Correo saliente (Mailgun)**~~ — **hecho** (20-sep-2026): configurado con `inbound.wxlter.dev` (el plan de Mailgun sólo permite un dominio) y probada una invitación de punta a punta | 🧑 ✅ | — |

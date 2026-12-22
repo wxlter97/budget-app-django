@@ -244,9 +244,8 @@ AI_TIMEOUT_SECONDS = env.int("AI_TIMEOUT_SECONDS", default=25)
 # ---------------------------------------------------------------------------
 # Backup de la base (manage.py backup_database, ver RUNBOOK.md)
 # ---------------------------------------------------------------------------
-# Neon en plan free retiene ~24 h de historial, que con usuarios de verdad no
-# alcanza para recuperarse de un borrado que se note al tercer día. El volcado
-# diario a GCS cubre esa ventana por centavos.
+# La base vive en el plan gratis de Supabase, que no incluye respaldos: el
+# volcado diario a GCS es la única forma de recuperarse de un borrado.
 #
 # Por defecto va al mismo bucket de los recibos (una variable menos que
 # configurar), en el prefijo de abajo. Si preferís separarlo — por ejemplo para
@@ -331,7 +330,7 @@ SPECTACULAR_SETTINGS = {
     "TITLE": "budget API",
     "DESCRIPTION": "API REST de presupuesto personal/compartido (iOS + web).",
     # Bump manual en cada release que cambia comportamiento -- ver CHANGELOG.md.
-    "VERSION": "1.12.0",
+    "VERSION": "1.12.1",
     "SERVE_INCLUDE_SCHEMA": False,
     "COMPONENT_SPLIT_REQUEST": True,
     "SWAGGER_UI_DIST": "SIDECAR",
@@ -476,8 +475,8 @@ INVITE_ACCEPT_URL_BASE = env("INVITE_ACCEPT_URL_BASE", default="budget://invite"
 # ---------------------------------------------------------------------------
 # "Continuar con Google": client ID(s) OAuth contra los que se valida el
 # id_token (uno por plataforma -- iOS, Android, web -- todos apuntan a la
-# misma cuenta de Google Cloud). Vacío = se acepta cualquier audiencia (solo
-# para desarrollo local sin credenciales reales todavía).
+# misma cuenta de Google Cloud). Vacío = se rechaza todo en producción; sólo
+# con DEBUG se acepta cualquier audiencia (desarrollo sin credenciales).
 # ---------------------------------------------------------------------------
 GOOGLE_CLIENT_IDS = [c for c in env.list("GOOGLE_CLIENT_IDS", default=[]) if c]
 

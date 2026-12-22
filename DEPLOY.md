@@ -21,7 +21,7 @@ corren solas. Se disparan a mano — ver [§6](#6-tareas-sin-celery).
 | Herramienta | Instalación |
 |---|---|
 | `gcloud` CLI | https://cloud.google.com/sdk/docs/install → `gcloud init` |
-| Cuenta Neon | https://neon.tech |
+| Cuenta Supabase | https://supabase.com |
 | Cuenta Vercel | https://vercel.com |
 | Node 20+ | ya lo tenés para `web/` |
 
@@ -461,8 +461,8 @@ Un solo bucket privado cubre las dos cosas que hoy no tienen dónde vivir:
 - **Los recibos** (`Transaction.receipt`). Sin bucket se guardan en el disco del
   contenedor, que en Cloud Run es efímero: **se borran en cada deploy**.
 - **El volcado diario de la base** (`manage.py backup_database`, §6), que va al
-  prefijo `backups/db/` del mismo bucket. Sin él el único respaldo son las ~24 h
-  de historial que retiene Neon en plan free.
+  prefijo `backups/db/` del mismo bucket. Es el único respaldo: el plan gratis
+  de Supabase no los incluye.
 
 Es un bucket, no dos, porque el código ya usa `GS_BUCKET_NAME` para las dos
 cosas. Si algún día querés separarlos —el argumento no es el costo sino el
@@ -545,7 +545,7 @@ gcloud run services update budget-api --region us-east1 \
 ```
 
 El Job diario necesita la **misma** variable — está en el `--set-env-vars` de
-§6.1. Sin ella el backup avisa en los logs y no hace nada.
+§6.1. Sin ella el job termina en error y avisa a Discord.
 
 #### Comprobar
 
@@ -589,7 +589,7 @@ para que lo lea Gemini) deja esas mismas cifras en **~$0.10 y ~$0.90**, y de
 paso hace la subida 8× más rápida con datos móviles — que es lo que el usuario
 nota. Necesita `expo-image-manipulator`, que hoy no es dependencia del front.
 
-Los volcados de la base ni se notan: comprimidos, y Neon free topa en 0.5 GB.
+Los volcados de la base ni se notan: comprimidos, y Supabase free topa en 500 MB.
 Con recibos chicos la comisión de Autoclass pasa a ser el renglón más grande,
 y aun así son centavos.
 
@@ -713,7 +713,7 @@ gcloud run services update budget-api --region us-east1 \
 3. Recargá en `/dashboard` (verifica el rewrite SPA).
 4. `https://budget-api-XXXX.a.run.app/admin/` con el superusuario.
 
-La **primera** request del día tarda ~2-4 s (Cloud Run + Neon despiertan).
+La **primera** request del día tarda ~2-4 s (Cloud Run despierta).
 
 ---
 
@@ -728,7 +728,7 @@ mismo día, o a una hora que no es la ideal.
 El backup va último a propósito: si `pg_dump` falla o el bucket rechaza la
 subida, el job queda marcado como fallido en Cloud Run — que es como uno se
 entera — pero para entonces los recordatorios ya salieron. Necesita
-`GS_BUCKET_NAME` (o `DB_BACKUP_BUCKET`) en el Job, si no avisa y no hace nada —
+`GS_BUCKET_NAME` (o `DB_BACKUP_BUCKET`) en el Job, si no el paso falla —
 el bucket se crea en [§2.5](#25-bucket-de-gcs--recibos-y-backups-una-sola-vez).
 Restaurar desde un volcado: `RUNBOOK.md` §9.
 
@@ -886,14 +886,14 @@ ejecución que falle. Eso se ve en `RUNBOOK.md` §5.
   gcloud artifacts repositories set-cleanup-policies cloud-run-source-deploy \
     --location us-east1 --policy-file /tmp/cleanup.json
   ```
-- **Neon free**: 0.5 GB, 100 h cómputo/mes, auto-suspende a los 5 min.
+- **Supabase free**: 500 MB.
 - **Cloud Run free**: 2 M req, 360 000 GiB-s, 180 000 vCPU-s al mes.
 - **Vercel Hobby**: gratis uso no comercial, ~100 GB banda/mes.
 - **Cloud Storage**: 5 GiB de Standard gratis para siempre en regiones de
   EE.UU. Con Autoclass lo viejo baja solo de clase; el detalle y las cifras
   proyectadas están en §2.5.
-- **Backups**: Neon free retiene ~24 h. El volcado diario a GCS (§6) cubre el
-  resto por centavos.
+- **Backups**: Supabase free no los incluye. El volcado diario a GCS (§6) es el
+  único respaldo, por centavos.
 
 ---
 

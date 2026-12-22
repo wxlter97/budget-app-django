@@ -1,6 +1,6 @@
 # Configuración pendiente — cosas ya implementadas que no funcionan hasta que las configures
 
-> Inventario al 19 sep 2026. Todo lo de acá **ya está programado y probado**; lo que falta
+> Inventario al 19 sep 2026, revisado contra producción el 22 dic 2026. Todo lo de acá **ya está programado y probado**; lo que falta
 > es una cuenta, una key, un DNS o unas filas en `/admin/`. Mientras falte, la función
 > existe en el código pero no hace nada (en casi todos los casos a propósito: el default
 > es "desactivado y sin romper nada", nunca "abierto por accidente").
@@ -21,11 +21,12 @@
       sube a `backups/db/`.
       La misma variable habilita el volcado diario de la base (`manage.py backup_database`, que
       corre solo al final del job diario y guarda en `backups/db/` del mismo bucket): sin ella
-      el comando avisa y no hace nada, y el único respaldo son las ~24 h de historial de Neon.
-      Lo avisa `common.W003` en cada arranque. Si preferís un bucket aparte para los backups
+      no hay ningún respaldo: el plan gratis de Supabase no los incluye.
+      **Se perdió en el job entre el 11-oct y el 22-dic-2026**, sin backups en ese lapso; ahora
+      sin bucket el job falla y avisa a Discord. También lo avisa `common.W003` en cada arranque. Si preferís un bucket aparte para los backups
       — otra política de retención, otro acceso — está `DB_BACKUP_BUCKET`. Restaurar:
-      `RUNBOOK.md` §9. El `pg_dump` de la imagen tiene que ser >= la versión de Neon (hoy 18,
-      `ARG PG_CLIENT_MAJOR` del Dockerfile); subirla cuando Neon suba, o el backup falla con
+      `RUNBOOK.md` §9. El `pg_dump` de la imagen tiene que ser >= la versión de la base (hoy 18,
+      `ARG PG_CLIENT_MAJOR` del Dockerfile); subirla si la base la pasa, o el backup falla con
       `server version mismatch` (RUNBOOK §9).
 - [x] **Tareas diarias en producción.** **Listo (23-sep-2026):** `budget-cron` corre a diario. No hay Celery en prod: los recordatorios, las
       transacciones recurrentes y los insights de comportamiento nuevos corren por
@@ -49,12 +50,9 @@
       el máximo de instancias**; hasta entonces `common.W001` es ruido. `CACHE_URL` lleva la URL
       completa con contraseña: va como secreto (`--set-secrets CACHE_URL=cache-url:latest`),
       nunca como variable en claro.
-- [ ] **Endpoint *pooled* de Neon en `DATABASE_URL`.** Con `DJANGO_DB_CONN_MAX_AGE=0` se abre una
-      conexión por request; contra el endpoint directo, las conexiones topan antes que el CPU en
-      cuanto hay más de una instancia. Host con `-pooler` +
-      `DJANGO_DB_DISABLE_SERVER_SIDE_CURSORS=True`; el check `common.W002` lo avisa. El host
-      ya es `-pooler` en producción (verificado el 19-sep-2026); **(verificar)** sólo la variable
-      de cursores.
+- [x] **Base en Supabase.** Migrada desde Neon el 23-oct-2026 (`DEPLOY.md` §1). El servicio y
+      el job tienen `DJANGO_DB_CONN_MAX_AGE=0` y los cursores del servidor desactivados.
+      Falta **(verificar)** que el proyecto de Neon esté cerrado y sin cobros.
 - [x] **Alerta cuando el job diario falla.** **Listo (23-sep-2026):** `run_daily_tasks` avisa a
       Discord (`OPS_WEBHOOK_URL`, que si está vacía usa `SUPPORT_WEBHOOK_URL`) qué pasos fallaron,
       y la política de Monitoring por correo (`infra/alerta-job-fallido.json`) queda de respaldo
@@ -85,6 +83,8 @@
       el gasto. Los modelos son de la serie 3 (`apps/ai/pricing.py`): los 2.5 devuelven 404 para
       cuentas nuevas aunque figuren en la lista de modelos. Al encender la IA, mergear el
       borrador de la política de privacidad (`moneyapp`, sección "Inteligencia artificial").
+      **Estado al 22-dic-2026:** la key está conectada al servicio y a `budget-cron`. Falta
+      confirmar el crédito de prepago y prender el interruptor `ai`.
       **Ojo con `budget-admin`:** su imagen no se sincronizaba con los deploys, así que la
       primera vez sembró los planes *sin* las claves de IA; ya se sincroniza (ver
       `deploy.yml`).
@@ -116,17 +116,17 @@
       `manage.py grandfather_existing_users` si ya hay usuarios reales de antes. Sin esto no
       se puede cobrar y los planes quedan sin precio. Ojo con el webhook: si deja de llegar,
       nadie se activa después de pagar (`RUNBOOK.md` §6).
-- [ ] **"Continuar con Google".** `GOOGLE_CLIENT_IDS` en el backend **y**
-      `EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID` / `_ANDROID_` / `_WEB_` en el front. Hace falta un
-      OAuth client por plataforma en Google Cloud Console. Sin ninguno configurado, el botón
-      de Google directamente no se muestra (no queda un botón roto).
+- [ ] **"Continuar con Google".** El front ya trae el client ID web y desde el 22-dic-2026 el
+      servicio tiene el mismo en `GOOGLE_CLIENT_IDS`. Falta **(verificar)** entrando con una
+      cuenta real. Vacío, el backend rechaza todo: antes aceptaba tokens emitidos para
+      cualquier app. iOS y Android sólo hacen falta con build nativo.
 
 ## Prioridad 3 — notificaciones push
 
 El centro de notificaciones dentro de la app funciona sin nada de esto; lo que falta es el
 aviso *fuera* de la app.
 
-- [x] **Push en navegador (VAPID).** **Listo (23-sep-2026):** el job ya tiene las tres variables. `manage.py generate_vapid_keys` y pegar
+- [x] **Push en navegador (VAPID).** **Listo (22-dic-2026):** el job tiene las tres variables; estuvo sin dos de ellas desde octubre. `manage.py generate_vapid_keys` y pegar
       `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` / `VAPID_SUBJECT`. Vacío = se omiten los pushes
       a navegadores. Es el que más rinde hoy, porque la app en producción es la web.
       **Estado al 19-sep-2026:** las tres variables ya están en el *servicio* (desde el 14-sep,
@@ -135,7 +135,7 @@ aviso *fuera* de la app.
       configurado". Falta pasárselas al job (`gcloud run jobs update budget-cron
       --update-env-vars VAPID_PUBLIC_KEY=…,VAPID_SUBJECT=… --update-secrets
       VAPID_PRIVATE_KEY=vapid-private-key:latest`).
-- [ ] **Push nativo (iOS/Android).** Falta `extra.eas.projectId` en el `app.json` de `moneyapp`
+- [ ] **Push nativo (iOS/Android).** *En pausa: se usa sólo como PWA.* Falta `extra.eas.projectId` en el `app.json` de `moneyapp`
       (correr `eas init`), y después las credenciales de FCM para Android y de APNs para iOS
       (esto último requiere cuenta de Apple Developer, ~$99/año). Sin el `projectId` la app
       loguea un aviso y no registra el token — no hay build nativo publicado todavía, así que
@@ -143,12 +143,10 @@ aviso *fuera* de la app.
 
 ## Prioridad 4 — visibilidad y cosas menores
 
-- [x] **Sentry.** **Listo (23-sep-2026):** backend, job y front. `SENTRY_DSN` en el backend y `EXPO_PUBLIC_SENTRY_DSN` en el front. Vacío =
-      ni se importa el SDK. Hasta que esté, los errores de producción sólo se ven si un
-      usuario te los cuenta. **Estado al 19-sep-2026:** `SENTRY_DSN` ya está en el servicio
-      (secreto `sentry-dsn`, desde el 14-sep) pero no en el job `budget-cron`, así que los
-      fallos del job diario no llegan a Sentry. Se le pasa con `--update-secrets
-      SENTRY_DSN=sentry-dsn:latest`. Falta confirmar `EXPO_PUBLIC_SENTRY_DSN` en el front.
+- [ ] **Sentry del backend.** El front lo tiene. En el backend se perdió el 11-oct-2026: el
+      secreto `sentry-dsn` fue borrado y ni el servicio ni `budget-cron` tienen `SENTRY_DSN`.
+      Hay que crear el secreto de nuevo y pasárselo a los dos con `--update-secrets
+      SENTRY_DSN=sentry-dsn:latest`. Vacío = ni se importa el SDK.
 - [ ] **Avisos de tickets de soporte.** `SUPPORT_WEBHOOK_URL` (webhook de un canal de Discord).
       Vacío = los tickets se guardan en la base pero nadie te avisa que entraron.
       **Estado al 20-sep-2026:** `SUPPORT_WEBHOOK_URL` ya está en el servicio como el secreto
