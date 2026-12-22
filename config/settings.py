@@ -27,9 +27,12 @@ env = environ.Env(
     SUPPORT_WEBHOOK_URL=(str, ""),
 )
 
-# Lee budget/.env si existe (no obligatorio en producción)
+# Lee budget/.env si existe (no obligatorio en producción). En tests no se
+# usa el .env local para evitar que una base de datos local o secretos del
+# entorno de desarrollo interfieran con la suite aislada (que debe correr sobre
+# SQLite por defecto).
 env_file = BASE_DIR / ".env"
-if env_file.exists():
+if env_file.exists() and not RUNNING_TESTS:
     env.read_env(str(env_file))
 
 # Producción (Cloud Run): TODOS los secretos en UN solo secreto de Secret
@@ -40,7 +43,7 @@ if env_file.exists():
 # de entorno normales ganan sobre el archivo (`read_env` no pisa lo ya
 # definido), así que se puede migrar de a una variable sin romper nada.
 secrets_file = env("SECRETS_ENV_FILE", default="/secrets/budget.env")
-if Path(secrets_file).is_file():
+if Path(secrets_file).is_file() and not RUNNING_TESTS:
     env.read_env(secrets_file)
 
 # ---------------------------------------------------------------------------

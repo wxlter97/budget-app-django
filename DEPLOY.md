@@ -1,7 +1,7 @@
-# Deploy — Neon + Cloud Run + Vercel (sin Celery)
+# Deploy — PostgreSQL + Cloud Run + Vercel (sin Celery)
 
 ```
-Vercel ──HTTPS──> Cloud Run (Django + Gunicorn) ──> Neon (Postgres)
+Vercel ──HTTPS──> Cloud Run (Django + Gunicorn) ──> PostgreSQL administrado
   cliente Expo web   API REST /api/v1                 serverless
   gratis             escala a cero                    0.5 GB gratis
 ```
@@ -34,11 +34,50 @@ gcloud services enable run.googleapis.com cloudbuild.googleapis.com artifactregi
 
 ---
 
-## 1. Base de datos — Neon
+## 1. Base de datos — PostgreSQL administrado
+
+La aplicación sólo requiere PostgreSQL estándar y lee la conexión desde
+`DATABASE_URL`; no depende de APIs de Neon o Supabase. Para mantener costo cero,
+Supabase Free es una alternativa administrada con 500 MB de almacenamiento.
+
+### 1.1 Migrar desde Neon a Supabase
+
+No borres ni pauses Neon hasta validar la aplicación contra Supabase. El script
+local pide ambas URLs sin mostrarlas ni guardarlas:
+
+```bash
+bash scripts/migrate-neon-to-supabase.sh
+```
+
+Usa la conexión **directa** de Supabase (puerto `5432`) para restaurar. Si tu
+red no tiene IPv6, la conexión directa `db.<project-ref>.supabase.co` puede no
+funcionar: en ese caso usa el **pooler de sesión** de Supabase, también en el
+puerto `5432`. El pooler de transacciones (normalmente puerto `6543`) se
+reserva para la aplicación en Cloud Run. La restauración usa
+`--no-owner --no-privileges`,
+porque el rol administrado de Supabase no coincide con el rol de Neon.
+
+Después de restaurar, valida los datos y ejecuta las migraciones de Django
+contra Supabase antes de cambiar producción:
+
+```bash
+DATABASE_URL='URL_DIRECTA_DE_SUPABASE' python manage.py migrate --plan
+```
+
+No pegues URLs con contraseñas en el repositorio, el chat ni el historial de
+shell. La URL que se configure en Cloud Run debe ser la del pooler de
+transacciones, con:
+
+```text
+DJANGO_DB_CONN_MAX_AGE=0
+DJANGO_DB_DISABLE_SERVER_SIDE_CURSORS=True
+```
+
+### 1.2 Neon (referencia)
 
 1. **New Project** → nombre `budget`, región **AWS US East (N. Virginia)**.
 2. En *Connection Details* activá **Connection pooling** y copiá el connection string
-   **pooled** (el host lleva `-pooler`). Es el que usa producción, y es el que pide
+   **pooled** (el host lleva `-pooler`). Es el que usaba producción con Neon, y es el que pide
    el check `common.W002`; además hace falta `DJANGO_DB_DISABLE_SERVER_SIDE_CURSORS=True`
    (ver `CONFIG-PENDIENTE.md`). Las migraciones y el `pg_dump` del backup funcionan
    igual por ahí.
@@ -46,6 +85,76 @@ gcloud services enable run.googleapis.com cloudbuild.googleapis.com artifactregi
    ```
    postgres://budget_owner:npg_XXXX@ep-nombre-123456-pooler.us-east-1.aws.neon.tech/neondb?sslmode=require
    ```
+
+### 1.3 Cambiar Cloud Run a Supabase
+
+Después de validar el dump y `migrate --plan`, carga la URL del **Session
+pooler** de Supabase (puerto `5432`) como una nueva versión del secreto. El
+valor no queda en el historial de shell:
+
+```bash
+printf "URL de Supabase (Session pooler, puerto 5432): "
+read -r -s SUPABASE_DATABASE_URL
+printf '\n'
+printf '%s' "$SUPABASE_DATABASE_URL" \
+  | gcloud secrets versions add database-url --data-file=-
+unset SUPABASE_DATABASE_URL
+```
+
+Fuerza una revisión nueva para que Cloud Run abra instancias con la versión
+nueva del secreto:
+
+```bash
+gcloud run services update budget-api \
+  --region us-east1 \
+  --update-secrets "DATABASE_URL=database-url:latest" \
+  --update-env-vars "DJANGO_DB_CONN_MAX_AGE=0,DJANGO_DB_DISABLE_SERVER_SIDE_CURSORS=True"
+```
+
+Comprueba la revisión antes de retirar Neon:
+
+```bash
+SERVICE_URL="$(gcloud run services describe budget-api --region us-east1 --format='value(status.url)')"
+curl --fail --silent --show-error "$SERVICE_URL/healthz/"
+```
+
+Si falla la aplicación, el rollback consiste en agregar una nueva versión del
+secreto con la URL anterior de Neon y repetir el `gcloud run services update`.
+
+### 1.4 Retirar Neon después de la migración
+
+Después de validar producción, conserva un dump final fuera del repositorio y
+comprueba que Cloud Run y `budget-cron` ya usan la URL de Supabase. Luego
+elimina el proyecto de Neon desde el dashboard de Neon. No basta con cerrar la
+pestaña: revisa también **Billing** de la organización para confirmar que no
+quedó un plan de pago o una suscripción activa.
+
+El dump final es sólo respaldo; no contiene secretos del entorno. Guárdalo en
+un disco seguro y no lo subas al repositorio:
+
+```bash
+mkdir -p "$HOME/Downloads/budget-backups"
+chmod 700 "$HOME/Downloads/budget-backups"
+printf "URL de Neon (origen): "
+read -r -s NEON_DATABASE_URL
+printf '\n'
+/opt/homebrew/opt/postgresql@18/bin/pg_dump \
+  --format=custom \
+  --no-owner \
+  --no-privileges \
+  --file="$HOME/Downloads/budget-backups/budget-neon-final.dump" \
+  "$NEON_DATABASE_URL"
+unset NEON_DATABASE_URL
+chmod 600 "$HOME/Downloads/budget-backups/budget-neon-final.dump"
+/opt/homebrew/opt/postgresql@18/bin/pg_restore \
+  --list "$HOME/Downloads/budget-backups/budget-neon-final.dump" \
+  | head -40
+```
+
+Si el listado termina correctamente, en Neon: **Project → Settings →
+General → Delete project**. Después revisa **Organization → Billing** y
+confirma que no haya otro proyecto, plan o método de cobro activo. Conserva el
+dump hasta confirmar el siguiente ciclo de facturación.
 
 Las migraciones corren solas al arrancar el contenedor; no hay que crear tablas.
 
