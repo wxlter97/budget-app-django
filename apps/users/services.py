@@ -38,6 +38,10 @@ def verify_google_id_token(id_token: str, *, timeout=5) -> dict:
         raise GoogleTokenError("Respuesta inesperada de Google.") from exc
 
     allowed_client_ids = settings.GOOGLE_CLIENT_IDS
+    if not allowed_client_ids and not settings.DEBUG:
+        # Sin la lista no se puede saber para qué app se emitió el token:
+        # aceptarlo dejaría entrar con el que obtuvo cualquier otra app.
+        raise GoogleTokenError("El acceso con Google no está configurado.")
     if allowed_client_ids and claims.get("aud") not in allowed_client_ids:
         raise GoogleTokenError("El token no corresponde a esta app.")
     if str(claims.get("email_verified")).lower() != "true":

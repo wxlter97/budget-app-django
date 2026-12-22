@@ -11,8 +11,20 @@ from django.test import TestCase, override_settings
 
 
 class RunDailyTasksCommandTests(TestCase):
+    CMD = "apps.common.management.commands.run_daily_tasks"
+
     def test_runs_without_crashing_on_an_empty_database(self):
-        call_command("run_daily_tasks")
+        with patch(f"{self.CMD}.backup_database"):
+            call_command("run_daily_tasks", stdout=StringIO())
+
+    @override_settings(
+        DB_BACKUP_BUCKET="", OPS_WEBHOOK_URL="https://discord.com/api/webhooks/x/y"
+    )
+    def test_missing_backup_bucket_fails_and_notifies(self):
+        with patch(f"{self.CMD}.requests.post") as post:
+            with self.assertRaisesMessage(CommandError, "Backup de la base"):
+                call_command("run_daily_tasks", stdout=StringIO(), stderr=StringIO())
+        self.assertIn("GS_BUCKET_NAME", post.call_args.kwargs["json"]["content"])
 
 
 class RunDailyTasksFailureTests(TestCase):
@@ -59,7 +71,10 @@ class RunDailyTasksFailureTests(TestCase):
 
     @override_settings(OPS_WEBHOOK_URL="https://discord.com/api/webhooks/x/y")
     def test_success_sends_nothing(self):
-        with patch(f"{self.CMD}.requests.post") as post:
+        with (
+            patch(f"{self.CMD}.backup_database"),
+            patch(f"{self.CMD}.requests.post") as post,
+        ):
             call_command("run_daily_tasks", stdout=StringIO())
         post.assert_not_called()
 

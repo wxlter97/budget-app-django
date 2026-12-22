@@ -1,17 +1,16 @@
 """
 Vuelca la base con `pg_dump` y sube el archivo a Google Cloud Storage.
 
-Por qué existe: Neon en plan free retiene ~24 h de historial. Eso cubre el
-"borré algo hace un rato", no el "nos dimos cuenta el lunes". Un volcado
-diario a GCS cuesta centavos y es lo único que permite volver a un estado de
-la semana pasada.
+Por qué existe: la base vive en el plan gratis de Supabase, que no incluye
+respaldos. Un volcado diario a GCS cuesta centavos y es lo único que permite
+volver a un estado anterior.
 
     python manage.py backup_database            # vuelca y sube a GCS
     python manage.py backup_database --to /tmp  # vuelca a un archivo local
 
-Corre solo, todos los días, como primer paso de `run_daily_tasks` (ver
-DEPLOY.md §6). Si no hay bucket configurado avisa y no hace nada — el aviso
-sale en los logs de Cloud Run y `common.W003` lo repite en cada arranque.
+Corre solo, todos los días, como último paso de `run_daily_tasks` (ver
+DEPLOY.md §6). Si no hay bucket configurado falla, para que el job diario quede
+en error y avise a Discord; sólo con DEBUG (desarrollo) avisa y no hace nada.
 
 Formato: `--format=custom` (comprimido, y permite restaurar tablas sueltas con
 `pg_restore -t`). Restaurar está documentado en RUNBOOK.md.
@@ -65,15 +64,18 @@ class Command(BaseCommand):
         bucket = settings.DB_BACKUP_BUCKET
         if not bucket and not options["to"]:
             # Antes del volcado y no después: no tiene sentido gastar el
-            # pg_dump para tirar el archivo. Es también lo que hace que el
-            # comando sea inofensivo en desarrollo y en los tests.
-            self.stdout.write(
-                self.style.WARNING(
-                    "AVISO: no hay DB_BACKUP_BUCKET ni GS_BUCKET_NAME, así que no se "
-                    "hace backup. La base queda sin más respaldo que las ~24 h de "
-                    "historial de Neon (ver CONFIG-PENDIENTE.md)."
-                )
+            # pg_dump para tirar el archivo.
+            message = (
+                "No hay DB_BACKUP_BUCKET ni GS_BUCKET_NAME, así que no se hace "
+                "backup. El plan gratis de Supabase no trae respaldos propios: sin "
+                "este volcado no hay de dónde recuperar (ver CONFIG-PENDIENTE.md)."
             )
+            if not settings.DEBUG:
+                # En producción es un error y no un aviso: el job terminaba "con
+                # éxito" sin respaldar nada y nadie lo notó del 11-oct al
+                # 22-dic-2026. Fallar es lo que dispara el aviso a Discord.
+                raise CommandError(message)
+            self.stdout.write(self.style.WARNING(f"AVISO: {message}"))
             return
 
         db = settings.DATABASES["default"]

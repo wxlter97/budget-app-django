@@ -10,6 +10,7 @@ from django.test import TestCase, override_settings
 from apps.users.services import GoogleTokenError, verify_google_id_token
 
 
+@override_settings(GOOGLE_CLIENT_IDS=["client-id"])
 class VerifyGoogleIdTokenTests(TestCase):
     def _claims(self, **overrides):
         claims = {
@@ -69,3 +70,12 @@ class VerifyGoogleIdTokenTests(TestCase):
         ).encode()
         claims = verify_google_id_token("sometoken")
         self.assertEqual(claims["aud"], "expected-client-id")
+
+    @patch("apps.users.services.urllib.request.urlopen")
+    @override_settings(GOOGLE_CLIENT_IDS=[])
+    def test_without_client_ids_everything_is_rejected_in_production(self, urlopen):
+        urlopen.return_value.__enter__.return_value.read.return_value = json.dumps(
+            self._claims()
+        ).encode()
+        with self.assertRaises(GoogleTokenError):
+            verify_google_id_token("sometoken")

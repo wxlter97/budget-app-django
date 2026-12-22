@@ -54,9 +54,8 @@ def neon_uses_pooled_endpoint(app_configs, **kwargs):
 
 @register(Tags.database, deploy=True)
 def database_backups_have_a_bucket(app_configs, **kwargs):
-    """Sin bucket, `backup_database` vuelca y tira el archivo, así que lo único
-    que queda es el historial de Neon: ~24 h en el plan free. Un borrado que se
-    note el lunes ya no tiene de dónde recuperarse."""
+    """Sin bucket, `backup_database` falla y no queda ningún respaldo: el plan
+    gratis de Supabase no los incluye."""
     if settings.DEBUG:
         return []
     if settings.DB_BACKUP_BUCKET:

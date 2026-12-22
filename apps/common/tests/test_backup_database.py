@@ -52,7 +52,14 @@ def _blob(name, days_old):
 class SinBucketTests(SimpleTestCase):
     databases = []
 
-    def test_avisa_y_no_gasta_un_pg_dump_que_va_a_tirar(self):
+    def test_en_produccion_falla_y_no_gasta_un_pg_dump(self):
+        with patch(f"{_MODULE}.subprocess.run") as run:
+            with self.assertRaisesMessage(CommandError, "GS_BUCKET_NAME"):
+                call_command("backup_database", stdout=StringIO())
+        run.assert_not_called()
+
+    @override_settings(DEBUG=True)
+    def test_en_desarrollo_avisa_y_no_gasta_un_pg_dump(self):
         out = StringIO()
         with patch(f"{_MODULE}.subprocess.run") as run:
             call_command("backup_database", stdout=out)
