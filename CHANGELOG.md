@@ -10,6 +10,16 @@ de la del frontend (`moneyapp`, que tiene su propio changelog).
 Para "qué falta"/planeamiento ver `ROADMAP.md`. Este archivo es sólo lo que
 ya se envió.
 
+## [1.13.0] - 2026-12-22
+
+### Agregado
+- Más filtros en `GET /transactions/` (y en `totals/` y `breakdown/`):
+  `amount_text` (parte del monto, como se escribe), `wallets`, `categories` y
+  `tags` (varios ids separados por coma), `refund` (`refundable`, `pending`,
+  `refunded`, `refund`), `has_receipt`, `is_autopay`, `is_installment`,
+  `is_split`, `is_shared` y `off_budget`.
+- `search` también encuentra por monto cuando el texto parece uno.
+
 ## [1.12.2] - 2026-12-22
 
 ### Corregido

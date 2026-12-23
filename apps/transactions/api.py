@@ -1,11 +1,12 @@
 import datetime as dt
 import io
 import mimetypes
+import re
 import uuid
 from decimal import Decimal
 
 from django.db import transaction as db_transaction
-from django.db.models import Case, Count, DecimalField, F, Max, Min, Q, Sum, When
+from django.db.models import Case, Count, DecimalField, Exists, F, Max, Min, OuterRef, Q, Sum, When
 from django.db.models.deletion import ProtectedError
 from django.http import FileResponse
 from django.utils import timezone
@@ -717,6 +718,23 @@ class RegisterRefundSerializer(serializers.Serializer):
         return value
 
 
+_AMOUNT_TEXT = re.compile(r"^(?:\d[\d,]*(?:\.\d*)?|\.\d+)$")
+
+
+def normalize_amount_text(value: str) -> str | None:
+    """Lo que alguien teclea buscando un monto ("$1,234.5", "12,50", "45.") como lo
+    guarda la base ("1234.5", "12.50", "45."), o None si no parece un monto."""
+    text = re.sub(r"[\s$€]", "", value or "")
+    # Coma seguida de uno o dos dígitos al final: es decimal, no de miles.
+    if "." not in text:
+        text = re.sub(r",(\d{1,2})$", r".\1", text)
+    return text.replace(",", "") if _AMOUNT_TEXT.match(text) else None
+
+
+class UUIDInFilter(filters.BaseInFilter, filters.UUIDFilter):
+    """Varios ids separados por coma: cumple el que coincida con cualquiera."""
+
+
 class TransactionFilter(filters.FilterSet):
     """Filtros de querystring para la lista de transacciones.
 
@@ -735,17 +753,85 @@ class TransactionFilter(filters.FilterSet):
     # ve vacío pese a tener saldo. `to_wallet` (abajo, en Meta.fields) queda
     # disponible aparte para quien de verdad quiera solo "las que entran".
     wallet = filters.UUIDFilter(method="filter_wallet")
+    # Los plurales aceptan varios ids separados por coma.
+    wallets = UUIDInFilter(method="filter_wallets")
+    categories = UUIDInFilter(field_name="category", lookup_expr="in")
+    tags = UUIDInFilter(method="filter_tags")
+    # Parte del monto tal como se escribe: "45.9" encuentra 45.90 y 145.99.
+    amount_text = filters.CharFilter(method="filter_amount_text")
+    refund = filters.ChoiceFilter(
+        method="filter_refund",
+        choices=[
+            ("refundable", "Reembolsable, devuelto o no"),
+            ("pending", "Reembolsable y todavía sin devolver"),
+            ("refunded", "Ya reembolsado"),
+            ("refund", "El ingreso que devuelve la plata"),
+        ],
+    )
+    has_receipt = filters.BooleanFilter(method="filter_has_receipt")
+    is_installment = filters.BooleanFilter(method="filter_is_installment")
+    # Dividida entre categorías (`split_group`) y entre personas (`shares`): son
+    # independientes, ver el modelo.
+    is_split = filters.BooleanFilter(field_name="split_group", lookup_expr="isnull", exclude=True)
+    is_shared = filters.BooleanFilter(method="filter_is_shared")
+    off_budget = filters.BooleanFilter(method="filter_off_budget")
 
     def filter_wallet(self, queryset, name, value):
-        return queryset.filter(Q(wallet=value) | Q(to_wallet=value))
+        return self.filter_wallets(queryset, name, [value])
+
+    def filter_wallets(self, queryset, name, value):
+        return queryset.filter(Q(wallet__in=value) | Q(to_wallet__in=value))
+
+    def filter_tags(self, queryset, name, value):
+        # `Exists` y no un join: con dos etiquetas de la misma transacción el join la
+        # repite, y `totals`/`breakdown` la sumarían dos veces.
+        through = Transaction.tags.through
+        return queryset.filter(
+            Exists(through.objects.filter(transaction_id=OuterRef("pk"), tag_id__in=value))
+        )
+
+    def filter_amount_text(self, queryset, name, value):
+        text = normalize_amount_text(value)
+        return queryset.none() if text is None else queryset.filter(amount__icontains=text)
+
+    def filter_refund(self, queryset, name, value):
+        return queryset.filter(**{
+            "refundable": {"is_refundable": True},
+            "pending": {"is_refundable": True, "is_refunded": False},
+            "refunded": {"is_refunded": True},
+            "refund": {"refund_of__isnull": False},
+        }[value])
+
+    def filter_has_receipt(self, queryset, name, value):
+        without = Q(receipt="") | Q(receipt__isnull=True)
+        return queryset.exclude(without) if value else queryset.filter(without)
+
+    def filter_is_installment(self, queryset, name, value):
+        by_source = Q(source=Transaction.SOURCE_INSTALLMENT)
+        return queryset.filter(by_source if value else ~by_source)
+
+    def filter_is_shared(self, queryset, name, value):
+        shared = Exists(TransactionShare.objects.filter(transaction_id=OuterRef("pk")))
+        return queryset.filter(shared if value else ~shared)
+
+    def filter_off_budget(self, queryset, name, value):
+        # Los ingresos nunca cuentan contra un presupuesto y las transferencias casi
+        # nunca: no son lo que busca quien pregunta "qué dejé fuera".
+        if value:
+            return queryset.filter(type=Transaction.TYPE_EXPENSE, counts_toward_budget=False)
+        return queryset.filter(counts_toward_budget=True).exclude(type=Transaction.TYPE_INCOME)
 
     def filter_search(self, queryset, name, value):
-        """Coincidencia parcial sobre descripción, categoría o cartera."""
-        return queryset.filter(
+        """Coincidencia parcial sobre descripción, categoría, cartera o monto."""
+        match = (
             Q(description__icontains=value)
             | Q(category__name__icontains=value)
             | Q(wallet__name__icontains=value)
         )
+        amount = normalize_amount_text(value)
+        if amount is not None:
+            match |= Q(amount__icontains=amount)
+        return queryset.filter(match)
 
     class Meta:
         model = Transaction
@@ -755,6 +841,7 @@ class TransactionFilter(filters.FilterSet):
             "category": ["exact"],
             "source": ["exact"],
             "is_recurring": ["exact"],
+            "is_autopay": ["exact"],
             "counts_toward_budget": ["exact"],
             "split_group": ["exact"],
             "is_refundable": ["exact"],
