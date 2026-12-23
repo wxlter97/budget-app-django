@@ -1,12 +1,14 @@
 """Filtros de querystring de la lista de transacciones (django-filter)."""
 import datetime as dt
+import uuid
 
 from django.contrib.auth import get_user_model
 from rest_framework import status
-from rest_framework.test import APITestCase
+from rest_framework.test import APISimpleTestCase, APITestCase
 
 from apps.accounts.models import Wallet
-from apps.transactions.models import Category, Transaction
+from apps.transactions.api import normalize_amount_text
+from apps.transactions.models import Category, Person, Tag, Transaction, TransactionShare
 from apps.workspaces.models import Membership, Workspace
 
 User = get_user_model()
@@ -130,3 +132,95 @@ class TransactionFilterTests(APITestCase):
         # Y desde el lado del origen, la sigue trayendo también (no se rompió
         # el caso normal).
         self.assertIn(str(incoming.id), self._list(wallet=str(self.acc.id)))
+
+    # -- monto por texto ----------------------------------------------------
+
+    def _txn(self, amount=5, **kw):
+        kw = {"wallet": self.acc, "category": self.food, "date": dt.date(2026, 10, 1), **kw}
+        return Transaction.objects.create(amount=amount, **kw)
+
+    def test_amount_text_matches_part_of_the_amount(self):
+        a, b = self._txn("45.99"), self._txn("145.95")
+        self._txn("54.99")
+        self.assertEqual(self._list(amount_text="45.9"), {str(a.id), str(b.id)})
+        self.assertEqual(self._list(amount_text="$145.95"), {str(b.id)})
+
+    def test_amount_text_that_is_not_a_number_matches_nothing(self):
+        self.assertEqual(self._list(amount_text="abc"), set())
+
+    def test_search_also_matches_the_amount(self):
+        by_amount = self._txn("45.99")
+        by_text = self._txn("7", description="Factura 45.99")
+        self.assertEqual(self._list(search="45.99"), {str(by_amount.id), str(by_text.id)})
+
+    # -- varios valores -----------------------------------------------------
+
+    def test_several_wallets_and_categories(self):
+        w2 = Wallet.objects.create(workspace=self.ws, name="2", purpose=Wallet.PURPOSE_SPENDING)
+        w3 = Wallet.objects.create(workspace=self.ws, name="3", purpose=Wallet.PURPOSE_SPENDING)
+        a, b = self._txn(wallet=w2), self._txn(wallet=w3)
+        self.assertEqual(self._list(wallets=f"{w2.id},{w3.id}"), {str(a.id), str(b.id)})
+        self.assertEqual(
+            self._list(wallets=str(w2.id), categories=f"{self.food.id},{self.salary.id}"),
+            {str(a.id)},
+        )
+
+    def test_several_tags_do_not_count_the_same_transaction_twice(self):
+        t1 = Tag.objects.create(workspace=self.ws, name="viaje")
+        t2 = Tag.objects.create(workspace=self.ws, name="trabajo")
+        both = self._txn("30")
+        both.tags.set([t1, t2])
+        params = {"tags": f"{t1.id},{t2.id}"}
+        self.assertEqual(self._list(**params), {str(both.id)})
+        res = self.client.get(
+            "/api/v1/transactions/totals/", params, **{HEADER: str(self.ws.id)}
+        )
+        self.assertEqual(float(res.data[0]["expenses"]), 30.0)
+
+    # -- banderas -----------------------------------------------------------
+
+    def test_refund_states(self):
+        pending = self._txn(is_refundable=True)
+        done = self._txn(is_refundable=True, is_refunded=True)
+        refund = self._txn(category=self.salary, refund_of=done, source=Transaction.SOURCE_REFUND)
+        self.assertEqual(self._list(refund="refundable"), {str(pending.id), str(done.id)})
+        self.assertEqual(self._list(refund="pending"), {str(pending.id)})
+        self.assertEqual(self._list(refund="refunded"), {str(done.id)})
+        self.assertEqual(self._list(refund="refund"), {str(refund.id)})
+
+    def test_each_flag_splits_the_list_in_two(self):
+        shared = self._txn()
+        person = Person.objects.create(workspace=self.ws, name="Ana")
+        TransactionShare.objects.create(transaction=shared, person=person, amount=2)
+        cases = {
+            "has_receipt": self._txn(receipt="recibos/x.jpg"),
+            "is_autopay": self._txn(is_autopay=True),
+            "is_recurring": self._txn(is_recurring=True),
+            "is_installment": self._txn(source=Transaction.SOURCE_INSTALLMENT),
+            "is_split": self._txn(split_group=uuid.uuid4()),
+            "is_shared": shared,
+        }
+        everything = self._list()
+        for flag, txn in cases.items():
+            with self.subTest(flag=flag):
+                self.assertEqual(self._list(**{flag: "true"}), {str(txn.id)})
+                self.assertEqual(self._list(**{flag: "false"}), everything - {str(txn.id)})
+
+    def test_off_budget_only_talks_about_spending(self):
+        off = self._txn(counts_toward_budget=False)
+        self.assertEqual(self._list(off_budget="true"), {str(off.id)})
+        self.assertEqual(
+            self._list(off_budget="false"),
+            {str(self.jul.id), str(self.aug_food.id), str(self.sep.id)},
+        )
+
+
+class NormalizeAmountTextTests(APISimpleTestCase):
+    def test_what_people_type(self):
+        cases = {
+            "45": "45", "45.": "45.", ".99": ".99", "$1,234.5": "1234.5", "1,234": "1234",
+            "12,50": "12.50", " 45.99 ": "45.99", "abc": None, "": None, "2026-10": None, "1.2.3": None,
+        }
+        for typed, expected in cases.items():
+            with self.subTest(typed=typed):
+                self.assertEqual(normalize_amount_text(typed), expected)
