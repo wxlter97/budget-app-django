@@ -83,19 +83,16 @@
       el gasto. Los modelos son de la serie 3 (`apps/ai/pricing.py`): los 2.5 devuelven 404 para
       cuentas nuevas aunque figuren en la lista de modelos. Al encender la IA, mergear el
       borrador de la política de privacidad (`moneyapp`, sección "Inteligencia artificial").
-      **Estado al 22-dic-2026:** la key está conectada al servicio y a `budget-cron`. Falta
-      confirmar el crédito de prepago y prender el interruptor `ai`.
+      **Estado al 22-dic-2026:** la key está conectada al servicio y a `budget-cron`, pero la IA
+      sigue **apagada por decisión** (interruptor `ai`): por ahora no se quiere gastar en ella.
       **Ojo con `budget-admin`:** su imagen no se sincronizaba con los deploys, así que la
       primera vez sembró los planes *sin* las claves de IA; ya se sincroniza (ver
       `deploy.yml`).
-- [ ] **Importación por correo bancario.** Necesita tres cosas y hoy no anda sin ellas:
-      1. `INBOUND_EMAIL_DOMAIN` + ruta *inbound* en Mailgun (o similar) apuntando al webhook,
-         con sus registros MX en el DNS.
-      2. `INBOUND_WEBHOOK_SECRET` (o `INBOUND_MAILGUN_SIGNING_KEY`). **Vacío = el endpoint
-         rechaza todo**, a propósito.
-      3. **Filas de `BankEmailSchema`** cargadas a mano en `/admin/` (es catálogo global,
-         sólo staff lo edita, y no hay fixtures). Sin el schema del banco, cada correo
-         importado termina en `EmailImportLog` con estado `failed`.
+- [ ] **Importación por correo bancario.** El dominio, el webhook y los `BankEmailSchema` de BAC,
+      Cuscatlán y Siman ya funcionan en producción. Los correos de Siman llegaban pero fallaban
+      todos por venir con negrita; corregido en 1.12.2. Falta prender el
+      interruptor `email_import` en `/admin/` (apagado, no deja confirmar) y activar el reenvío
+      desde los correos de los demás bancos.
 - [x] **Correo saliente (invitaciones a workspace).** **Listo (23-sep-2026):** probado con una
       invitación real. `EMAIL_HOST_USER` / `EMAIL_HOST_PASSWORD`
       de un *sending domain* verificado en Mailgun, más `DJANGO_DEFAULT_FROM_EMAIL` y
@@ -116,10 +113,10 @@
       `manage.py grandfather_existing_users` si ya hay usuarios reales de antes. Sin esto no
       se puede cobrar y los planes quedan sin precio. Ojo con el webhook: si deja de llegar,
       nadie se activa después de pagar (`RUNBOOK.md` §6).
-- [ ] **"Continuar con Google".** El front ya trae el client ID web y desde el 22-dic-2026 el
-      servicio tiene el mismo en `GOOGLE_CLIENT_IDS`. Falta **(verificar)** entrando con una
-      cuenta real. Vacío, el backend rechaza todo: antes aceptaba tokens emitidos para
-      cualquier app. iOS y Android sólo hacen falta con build nativo.
+- [x] **"Continuar con Google".** **Listo (22-dic-2026):** probado en la web con una cuenta real.
+      El client ID web va en el front y en `GOOGLE_CLIENT_IDS` del servicio, y en Google Cloud la
+      URI de redirección es `https://money.wxlter.dev` (sin barra ni ruta). Sin
+      `GOOGLE_CLIENT_IDS` el backend rechaza todo. iOS y Android sólo con build nativo.
 
 ## Prioridad 3 — notificaciones push
 
@@ -143,10 +140,8 @@ aviso *fuera* de la app.
 
 ## Prioridad 4 — visibilidad y cosas menores
 
-- [ ] **Sentry del backend.** El front lo tiene. En el backend se perdió el 11-oct-2026: el
-      secreto `sentry-dsn` fue borrado y ni el servicio ni `budget-cron` tienen `SENTRY_DSN`.
-      Hay que crear el secreto de nuevo y pasárselo a los dos con `--update-secrets
-      SENTRY_DSN=sentry-dsn:latest`. Vacío = ni se importa el SDK.
+- [x] **Sentry.** **Listo (22-dic-2026):** front, servicio y `budget-cron`, probado con un evento
+      real. El secreto `sentry-dsn` se había borrado el 11-oct-2026. Vacío = ni se importa el SDK.
 - [ ] **Avisos de tickets de soporte.** `SUPPORT_WEBHOOK_URL` (webhook de un canal de Discord).
       Vacío = los tickets se guardan en la base pero nadie te avisa que entraron.
       **Estado al 20-sep-2026:** `SUPPORT_WEBHOOK_URL` ya está en el servicio como el secreto
@@ -160,13 +155,8 @@ aviso *fuera* de la app.
 - [ ] **Deploy automático al mergear a `main`.** GitHub Actions + Workload Identity Federation
       para el backend y la integración de Git de Vercel para el front (`DEPLOY.md` §9).
       **(verificar)**
-- [ ] **Analítica (Umami Cloud).** `EXPO_PUBLIC_UMAMI_WEBSITE_ID` en el build del front. Vacío =
-      no se inyecta ningún script (`scripts/pwa-postbuild.js` en `moneyapp`) y `track()`
-      (`src/lib/analytics.ts`) no hace nada — la política de privacidad sigue siendo cierta tal
-      cual está, sin banner de consentimiento. **Estado al 22-sep-2026:** cuenta de Umami creada
-      con su Website ID; falta agregar la variable en Cloudflare Pages → el proyecto del front →
-      *Settings → Environment variables* (Production, y Preview si se quiere), junto al resto de
-      `EXPO_PUBLIC_*` (`DEPLOY.md` §3).
+- [x] **Analítica (Umami Cloud).** **Listo (22-dic-2026):** `EXPO_PUBLIC_UMAMI_WEBSITE_ID` está en
+      Cloudflare Pages y Umami acepta las visitas. Es el *Website ID*, no el *account ID*.
 
 ## No es configuración tuya, pero conviene saberlo
 
