@@ -10,6 +10,11 @@ de la del frontend (`moneyapp`, que tiene su propio changelog).
 Para "qué falta"/planeamiento ver `ROADMAP.md`. Este archivo es sólo lo que
 ya se envió.
 
+## [1.16.1] - 2026-12-23
+
+### Cambiado
+- Los mensajes que ve el usuario (errores y notificaciones) tratan de vos, igual que la app.
+
 ## [1.16.0] - 2026-12-22
 
 ### Agregado

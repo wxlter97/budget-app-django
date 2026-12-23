@@ -274,7 +274,7 @@ class MerchantRuleSerializer(serializers.ModelSerializer):
         if self.instance is not None:
             qs = qs.exclude(pk=self.instance.pk)
         if qs.exists():
-            raise serializers.ValidationError("Ya tienes una regla para ese comercio.")
+            raise serializers.ValidationError("Ya tenés una regla para ese comercio.")
         return value
 
     def validate_category(self, value):
@@ -631,7 +631,7 @@ class TransactionSerializer(serializers.ModelSerializer):
             and wallet.owner_id != user.id
         ):
             raise serializers.ValidationError(
-                {field: "No puedes usar una cartera privada ajena."}
+                {field: "No podés usar una cartera privada ajena."}
             )
         _reject_if_group_wallet(wallet, field)
 
@@ -651,7 +651,7 @@ class TransactionSerializer(serializers.ModelSerializer):
             attrs["type"] = txn_type
         if not txn_type:
             raise serializers.ValidationError(
-                {"type": "Requerido (o envía una categoría de la que deducirlo)."}
+                {"type": "Requerido (o enviá una categoría de la que deducirlo)."}
             )
 
         self._check_wallet(wallet, workspace, user, "wallet")
@@ -1072,7 +1072,7 @@ class TransactionViewSet(WorkspaceScopedViewSet):
         if wallet.workspace_id != self.request.workspace.id:
             raise ValidationError({"wallet": "La cartera es de otro workspace."})
         if wallet.visibility == Wallet.VISIBILITY_PRIVATE and wallet.owner_id != request.user.id:
-            raise ValidationError({"wallet": "No puedes usar una cartera privada ajena."})
+            raise ValidationError({"wallet": "No podés usar una cartera privada ajena."})
         _reject_if_group_wallet(wallet, "wallet")
 
         refund = services.register_refund(
@@ -1574,7 +1574,7 @@ class RecurringExpenseSerializer(WorkspaceScopedSerializerMixin, serializers.Mod
             attrs["type"] = txn_type
         if not txn_type:
             raise serializers.ValidationError(
-                {"type": "Requerido (o envía una categoría de la que deducirlo)."}
+                {"type": "Requerido (o enviá una categoría de la que deducirlo)."}
             )
 
         if txn_type == RecurringExpense.TYPE_TRANSFER:

@@ -443,7 +443,7 @@ def notify_statement_due():
 
             # 1. Cierre.
             if 0 <= (today - cutoff).days <= STATEMENT_CLOSED_GRACE_DAYS and cycle["remaining"] > 0:
-                text = f"{wallet.name}: paga {_money_text(cycle['remaining'], cur)}"
+                text = f"{wallet.name}: pagá {_money_text(cycle['remaining'], cur)}"
                 text += f" antes del {due.strftime('%d/%m')}" if due else ""
                 text += " para no pagar intereses."
                 if minimum is not None:
@@ -459,7 +459,7 @@ def notify_statement_due():
                 stage = "today" if days_left == 0 else "before"
                 when = "hoy" if days_left == 0 else f"antes del {due.strftime('%d/%m')}"
                 text = (
-                    f"{wallet.name}: paga {_money_text(cycle['remaining'], cur)} {when} "
+                    f"{wallet.name}: pagá {_money_text(cycle['remaining'], cur)} {when} "
                     f"para no pagar intereses (corte del {cutoff.strftime('%d/%m')})."
                 )
                 if cycle["minimum_remaining"]:
@@ -484,8 +484,8 @@ def notify_statement_due():
                     NotificationLog.KIND_STATEMENT_OVERDUE,
                     related,
                     "Pago de tarjeta vencido",
-                    f"{wallet.name}: vencido, paga {_money_text(owed, cur)} hoy. No registramos "
-                    f"{what} que vencía el {due.strftime('%d/%m')}; si ya pagaste, registra el pago.",
+                    f"{wallet.name}: vencido, pagá {_money_text(owed, cur)} hoy. No registramos "
+                    f"{what} que vencía el {due.strftime('%d/%m')}; si ya pagaste, registrá el pago.",
                 )
 
 
