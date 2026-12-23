@@ -95,6 +95,7 @@ def wipe_workspace_data(workspace, scope="movimientos"):
         Category,
         CategoryBudget,
         InstallmentPurchase,
+        MerchantRule,
         RecurringExpense,
         Tag,
         Transaction,
@@ -118,6 +119,9 @@ def wipe_workspace_data(workspace, scope="movimientos"):
     ).delete()[0]
 
     if scope == "todo":
+        deleted["merchant_rules"] = MerchantRule.all_objects.filter(
+            workspace=workspace
+        ).delete()[0]
         deleted["tags"] = Tag.all_objects.filter(workspace=workspace).delete()[0]
 
         # Carteras: hijas antes que padres (parent es on_delete=PROTECT).
@@ -169,6 +173,7 @@ def export_backup(workspace):
         Category,
         CategoryBudget,
         InstallmentPurchase,
+        MerchantRule,
         RecurringExpense,
         Tag,
         Transaction,
@@ -246,6 +251,10 @@ def export_backup(workspace):
             for c in categories
         ],
         "tags": [{"id": str(t.id), "name": t.name} for t in tags],
+        "merchant_rules": [
+            {"id": str(r.id), "merchant": r.merchant, "category": str(r.category_id)}
+            for r in MerchantRule.objects.filter(workspace=workspace, category__is_deleted=False)
+        ],
         "category_budgets": [
             {
                 "id": str(b.id),
@@ -328,6 +337,7 @@ def _check_no_id_collisions(workspace, data):
         Category,
         CategoryBudget,
         InstallmentPurchase,
+        MerchantRule,
         RecurringExpense,
         Tag,
         Transaction,
@@ -337,6 +347,7 @@ def _check_no_id_collisions(workspace, data):
         (Wallet, [r["id"] for r in data.get("wallets", [])], "workspace"),
         (Category, [r["id"] for r in data.get("categories", [])], "workspace"),
         (Tag, [r["id"] for r in data.get("tags", [])], "workspace"),
+        (MerchantRule, [r["id"] for r in data.get("merchant_rules", [])], "workspace"),
         (CategoryBudget, [r["id"] for r in data.get("category_budgets", [])], "workspace"),
         (RecurringExpense, [r["id"] for r in data.get("recurring_expenses", [])], "workspace"),
         (
@@ -383,6 +394,7 @@ def _check_required_fields(data):
     require(data.get("wallets", []), "wallets", ["id", "name"])
     require(data.get("categories", []), "categories", ["id", "name", "type"])
     require(data.get("tags", []), "tags", ["id", "name"])
+    require(data.get("merchant_rules", []), "merchant_rules", ["id", "merchant", "category"])
     require(
         data.get("category_budgets", []),
         "category_budgets",
@@ -433,10 +445,12 @@ def import_backup(workspace, data, requesting_user):
     """
     from apps.accounts.models import Wallet, WalletCard
     from apps.accounts.services import recompute_wallet_balance
+    from apps.transactions.services import merchant_key
     from apps.transactions.models import (
         Category,
         CategoryBudget,
         InstallmentPurchase,
+        MerchantRule,
         RecurringExpense,
         Tag,
         Transaction,
@@ -573,6 +587,19 @@ def import_backup(workspace, data, requesting_user):
             batch_size=BATCH,
         )
 
+        # --- reglas por comercio ---
+        MerchantRule.objects.bulk_create(
+            [
+                MerchantRule(
+                    id=row["id"], workspace=workspace, merchant=row["merchant"],
+                    # `bulk_create` no pasa por `save()`, que es quien la calcula.
+                    key=merchant_key(row["merchant"]), category_id=row["category"],
+                )
+                for row in data.get("merchant_rules", [])
+            ],
+            batch_size=BATCH,
+        )
+
         # --- presupuestos por categoría ---
         CategoryBudget.objects.bulk_create(
             [
@@ -687,6 +714,7 @@ def import_backup(workspace, data, requesting_user):
         "wallets": len(wallet_rows),
         "categories": len(cat_rows),
         "tags": len(tag_rows),
+        "merchant_rules": len(data.get("merchant_rules", [])),
         "category_budgets": len(budget_rows),
         "recurring_expenses": len(recurring_rows),
         "installment_purchases": len(installment_rows),

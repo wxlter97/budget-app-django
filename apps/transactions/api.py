@@ -29,6 +29,7 @@ from .models import (
     CategoryBudget,
     CategoryProvision,
     InstallmentPurchase,
+    MerchantRule,
     Person,
     RecurringExpense,
     Tag,
@@ -243,6 +244,64 @@ class TagSerializer(serializers.ModelSerializer):
     def create(self, validated_data):
         validated_data["workspace"] = self.context["workspace"]
         return super().create(validated_data)
+
+
+class MerchantRuleSerializer(serializers.ModelSerializer):
+    category = serializers.PrimaryKeyRelatedField(queryset=Category.objects.none())
+    category_name = serializers.CharField(source="category.name", read_only=True)
+
+    class Meta:
+        model = MerchantRule
+        fields = ("id", "merchant", "category", "category_name", "created_at")
+        read_only_fields = ("id", "created_at")
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if "workspace" in self.context:
+            self.fields["category"].queryset = Category.objects.filter(
+                workspace=self.context["workspace"]
+            )
+
+    def validate_merchant(self, value):
+        value = value.strip()
+        key = services.merchant_key(value)
+        # Con una sola letra calzaría medio historial.
+        if len(key) < 2:
+            raise serializers.ValidationError("Escribe al menos dos letras o números.")
+        qs = MerchantRule.objects.filter(
+            workspace=self.context["workspace"], key=key, category__is_deleted=False
+        )
+        if self.instance is not None:
+            qs = qs.exclude(pk=self.instance.pk)
+        if qs.exists():
+            raise serializers.ValidationError("Ya tienes una regla para ese comercio.")
+        return value
+
+    def validate_category(self, value):
+        if value.subcategories.filter(is_deleted=False).exists():
+            raise serializers.ValidationError("Elige una subcategoría, no un grupo.")
+        return value
+
+    def save(self, **kwargs):
+        # Una regla cuya categoría se eliminó no se ve, pero ocupa el comercio.
+        if merchant := self.validated_data.get("merchant"):
+            MerchantRule.objects.filter(
+                workspace=self.context["workspace"], key=services.merchant_key(merchant),
+                category__is_deleted=True,
+            ).update(is_deleted=True)
+        return super().save(**kwargs)
+
+    def create(self, validated_data):
+        validated_data["workspace"] = self.context["workspace"]
+        return super().create(validated_data)
+
+
+class MerchantRuleViewSet(WorkspaceScopedViewSet):
+    """Qué categoría lleva cada comercio. Se aplican al sugerir categoría; no tocan
+    las transacciones ya registradas."""
+
+    serializer_class = MerchantRuleSerializer
+    queryset = MerchantRule.objects.filter(category__is_deleted=False).select_related("category")
 
 
 class TagSummarySerializer(serializers.Serializer):

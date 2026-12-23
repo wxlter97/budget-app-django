@@ -24,6 +24,7 @@ from apps.transactions.api import (
     InstallmentPurchaseViewSet,
     PersonViewSet,
     RecurringExpenseViewSet,
+    MerchantRuleViewSet,
     TagViewSet,
     TransactionViewSet,
 )
@@ -48,6 +49,7 @@ router.register("wallets", WalletViewSet, basename="wallet")
 
 router.register("categories", CategoryViewSet, basename="category")
 router.register("tags", TagViewSet, basename="tag")
+router.register("merchant-rules", MerchantRuleViewSet, basename="merchant-rule")
 router.register("transactions", TransactionViewSet, basename="transaction")
 router.register("people", PersonViewSet, basename="person")
 router.register("category-budgets", CategoryBudgetViewSet, basename="categorybudget")

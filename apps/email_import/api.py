@@ -15,7 +15,13 @@ from rest_framework.views import APIView
 from apps.accounts.models import Wallet
 from apps.common.api import HasWorkspaceMembership
 from apps.transactions.models import Category, Transaction
-from apps.transactions.services import find_possible_duplicates, guess_category_by_merchant
+from apps.transactions.services import (
+    find_possible_duplicates,
+    merchant_key,
+    merchant_rules,
+    set_merchant_rule,
+    suggest_category,
+)
 
 from . import services
 from .models import BankEmailSchema, EmailImportLog
@@ -71,6 +77,8 @@ class EmailImportLogSerializer(serializers.ModelSerializer):
     bank_name = serializers.CharField(source="bank_schema.bank_name", read_only=True, default=None)
     suggested_category = serializers.SerializerMethodField()
     suggested_category_name = serializers.SerializerMethodField()
+    suggested_by = serializers.SerializerMethodField()
+    needs_review = serializers.SerializerMethodField()
 
     class Meta:
         model = EmailImportLog
@@ -78,30 +86,58 @@ class EmailImportLogSerializer(serializers.ModelSerializer):
             "id", "status", "bank_schema", "bank_name", "wallet",
             "raw_email_subject", "extracted_amount", "extracted_merchant",
             "extracted_date", "resulting_transaction", "error_message",
-            "suggested_category", "suggested_category_name",
+            "suggested_category", "suggested_category_name", "suggested_by", "needs_review",
             "created_at",
         )
         read_only_fields = fields
 
-    def _guess(self, log):
-        # Cacheado en la instancia: category y category_name comparten la
-        # misma consulta, y un mismo log solo se serializa una vez por
-        # response de todos modos.
-        if not hasattr(log, "_suggested_category_cache"):
-            log._suggested_category_cache = guess_category_by_merchant(
+    def _suggestion(self, log):
+        # Cacheada en la instancia: varios campos salen de la misma consulta. Las
+        # reglas se leen una vez por respuesta (el contexto se comparte en un listado).
+        if not hasattr(log, "_suggestion"):
+            if "merchant_rules" not in self.context:
+                self.context["merchant_rules"] = merchant_rules(log.workspace)
+            log._suggestion = suggest_category(
                 workspace=log.workspace,
                 txn_type=Transaction.TYPE_EXPENSE,
                 merchant=log.extracted_merchant,
+                rules=self.context["merchant_rules"],
             )
-        return log._suggested_category_cache
+        return log._suggestion
 
     def get_suggested_category(self, log) -> str | None:
-        guess = self._guess(log)
+        guess = self._suggestion(log).category
         return str(guess.id) if guess else None
 
     def get_suggested_category_name(self, log) -> str | None:
-        guess = self._guess(log)
+        guess = self._suggestion(log).category
         return guess.name if guess else None
+
+    def get_suggested_by(self, log) -> str | None:
+        return self._suggestion(log).source
+
+    def get_needs_review(self, log) -> str | None:
+        """Por qué no se puede confirmar junto con otras: "data" (falta monto o fecha),
+        "wallet", "category" (sin sugerencia clara) o "duplicate". `None` = lista."""
+        if log.status != EmailImportLog.STATUS_PENDING:
+            return None
+        if log.extracted_amount is None or log.extracted_date is None:
+            return "data"
+        if not _can_use_wallet(log.wallet, self.context["request"].user):
+            return "wallet"
+        if not self._suggestion(log).is_clear:
+            return "category"
+        if find_possible_duplicates(
+            wallet=log.wallet, amount=log.extracted_amount, date=log.extracted_date
+        ).exists():
+            return "duplicate"
+        return None
+
+
+def _can_use_wallet(wallet, user):
+    return wallet is not None and not wallet.is_deleted and (
+        wallet.visibility == Wallet.VISIBILITY_SHARED or wallet.owner_id == user.id
+    )
 
 
 class ConfirmImportSerializer(serializers.Serializer):
@@ -121,12 +157,67 @@ class ConfirmImportSerializer(serializers.Serializer):
     amount = serializers.DecimalField(max_digits=14, decimal_places=2, required=False)
     date = serializers.DateField(required=False)
     description = serializers.CharField(max_length=255, required=False, allow_blank=True)
+    # Crea (o cambia) la regla "este comercio siempre va a `category`".
+    rule_merchant = serializers.CharField(max_length=100, required=False, allow_blank=True)
+
+    def validate_rule_merchant(self, value):
+        if value and len(merchant_key(value)) < 2:
+            raise serializers.ValidationError("Escribe al menos dos letras o números.")
+        return value
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         workspace = self.context["workspace"]
         self.fields["wallet"].queryset = Wallet.objects.filter(workspace=workspace)
         self.fields["category"].queryset = Category.objects.filter(workspace=workspace)
+
+
+class ConfirmManyItemSerializer(serializers.Serializer):
+    id = serializers.UUIDField()
+    # La que el usuario vio en pantalla: es la que se guarda, aunque la sugerencia cambie.
+    category = serializers.PrimaryKeyRelatedField(queryset=Category.objects.none())
+
+
+class ConfirmManySerializer(serializers.Serializer):
+    items = serializers.ListField(child=serializers.DictField(), allow_empty=False, max_length=200)
+
+    def validate_items(self, value):
+        items = ConfirmManyItemSerializer(data=value, many=True, context=self.context)
+        items.child.fields["category"].queryset = Category.objects.filter(
+            workspace=self.context["workspace"], type=Transaction.TYPE_EXPENSE
+        )
+        items.is_valid(raise_exception=True)
+        return items.validated_data
+
+
+class ConfirmManyResultSerializer(serializers.Serializer):
+    confirmed = serializers.ListField(child=serializers.UUIDField())
+    skipped = serializers.ListField(child=serializers.UUIDField())
+
+
+def _create_transaction(log, user, *, wallet, category, amount, date, description):
+    txn = Transaction.objects.create(
+        wallet=wallet, category=category, amount=amount, description=description,
+        date=date, created_by=user, source=Transaction.SOURCE_EMAIL_IMPORT,
+    )
+    log.resulting_transaction = txn
+    log.wallet = wallet
+    log.status = EmailImportLog.STATUS_CONFIRMED
+    log.save(update_fields=["resulting_transaction", "wallet", "status", "updated_at"])
+
+
+def _require_can_confirm(workspace):
+    from apps.billing.services import require_feature_for_workspace
+    from apps.common.services import require_module_enabled
+
+    # El log se crea igual en cualquier plan (ver `ingest_inbound_email`
+    # -- así una workspace Free ve lo que se está perdiendo), pero
+    # confirmarlo (crear la transacción de verdad) es lo que gatea.
+    require_feature_for_workspace(workspace, "import_email")
+    # Interruptor de emergencia aparte del plan: si el parseo de un banco
+    # empieza a confirmar montos/fechas mal, un admin apaga "email_import"
+    # entero desde el admin sin tocar el código (ver `apps.common.models.ModuleFlag`).
+    require_module_enabled("email_import")
 
 
 def _resolve_pending_notification(log):
@@ -162,18 +253,8 @@ class EmailImportLogViewSet(
 
     @action(detail=True, methods=["post"])
     def confirm(self, request, pk=None):
-        from apps.billing.services import require_feature_for_workspace
-        from apps.common.services import require_module_enabled
-
         log = self.get_object()
-        # El log se crea igual en cualquier plan (ver `ingest_inbound_email`
-        # -- así una workspace Free ve lo que se está perdiendo), pero
-        # confirmarlo (crear la transacción de verdad) es lo que gatea.
-        require_feature_for_workspace(request.workspace, "import_email")
-        # Interruptor de emergencia aparte del plan: si el parseo de un banco
-        # empieza a confirmar montos/fechas mal, un admin apaga "email_import"
-        # entero desde el admin sin tocar el código (ver `apps.common.models.ModuleFlag`).
-        require_module_enabled("email_import")
+        _require_can_confirm(request.workspace)
         if log.status != EmailImportLog.STATUS_PENDING:
             raise ValidationError(f"El registro no está pendiente (status={log.status}).")
 
@@ -187,11 +268,11 @@ class EmailImportLogViewSet(
         amount = data.get("amount", log.extracted_amount)
         date = data.get("date", log.extracted_date)
         description = data.get("description") or log.extracted_merchant
-        category = data.get("category") or guess_category_by_merchant(
+        category = data.get("category") or suggest_category(
             workspace=request.workspace,
             txn_type=Transaction.TYPE_EXPENSE,
             merchant=log.extracted_merchant,
-        )
+        ).category
 
         missing = [
             name for name, value in (("wallet", wallet), ("amount", amount), ("date", date))
@@ -222,22 +303,59 @@ class EmailImportLogViewSet(
             )
 
         with db_transaction.atomic():
-            txn = Transaction.objects.create(
-                wallet=wallet,
-                category=category,
-                amount=amount,
-                description=description,
-                date=date,
-                created_by=request.user,
-                source=Transaction.SOURCE_EMAIL_IMPORT,
+            _create_transaction(
+                log, request.user, wallet=wallet, category=category, amount=amount,
+                date=date, description=description,
             )
-            log.resulting_transaction = txn
-            log.wallet = wallet
-            log.status = EmailImportLog.STATUS_CONFIRMED
-            log.save(update_fields=["resulting_transaction", "wallet", "status", "updated_at"])
+            if data.get("rule_merchant"):
+                set_merchant_rule(request.workspace, data["rule_merchant"], category)
 
         _resolve_pending_notification(log)
         return Response(self.get_serializer(log).data)
+
+    @extend_schema(request=ConfirmManySerializer, responses=ConfirmManyResultSerializer)
+    @action(detail=False, methods=["post"], url_path="confirm-many")
+    def confirm_many(self, request):
+        """Confirma de una vez las que no necesitan revisión, con los datos del correo.
+        Lo que ya no se puede (otra persona la confirmó, apareció un duplicado, o dos
+        del mismo envío son iguales) se devuelve en `skipped`, sin frenar al resto."""
+        _require_can_confirm(request.workspace)
+        serializer = ConfirmManySerializer(
+            data=request.data, context={"workspace": request.workspace}
+        )
+        serializer.is_valid(raise_exception=True)
+
+        confirmed, skipped = [], []
+        for item in serializer.validated_data["items"]:
+            with db_transaction.atomic():
+                # Bloqueada: un doble toque no puede crear la compra dos veces.
+                log = (
+                    EmailImportLog.objects.select_for_update()
+                    .filter(
+                        workspace=request.workspace, id=item["id"],
+                        status=EmailImportLog.STATUS_PENDING,
+                    )
+                    .first()
+                )
+                ok = (
+                    log is not None
+                    and log.extracted_amount is not None
+                    and log.extracted_date is not None
+                    and _can_use_wallet(log.wallet, request.user)
+                    and not find_possible_duplicates(
+                        wallet=log.wallet, amount=log.extracted_amount, date=log.extracted_date
+                    ).exists()
+                )
+                if ok:
+                    _create_transaction(
+                        log, request.user, wallet=log.wallet, category=item["category"],
+                        amount=log.extracted_amount, date=log.extracted_date,
+                        description=log.extracted_merchant,
+                    )
+            (confirmed if ok else skipped).append(item["id"])
+            if ok:
+                _resolve_pending_notification(log)
+        return Response({"confirmed": confirmed, "skipped": skipped})
 
     @action(detail=True, methods=["post"])
     def reject(self, request, pk=None):

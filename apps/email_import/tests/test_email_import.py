@@ -19,7 +19,7 @@ def make_workspace(owner, name):
     return ws
 
 
-class EmailImportConfirmTests(APITestCase):
+class EmailImportBase(APITestCase):
     @classmethod
     def setUpTestData(cls):
         cls.alice = User.objects.create_user("alice", "alice@example.com", "pw")
@@ -63,6 +63,8 @@ class EmailImportConfirmTests(APITestCase):
         defaults.update(kwargs)
         return EmailImportLog.objects.create(**defaults)
 
+
+class EmailImportConfirmTests(EmailImportBase):
     def test_confirm_creates_transaction_and_links_it(self):
         log = self._pending()
         resp = self.client.post(
@@ -335,3 +337,87 @@ class EmailImportNotificationTests(APITestCase):
             ).values_list("status", flat=True).distinct().get()
             == Notification.STATUS_RESOLVED
         )
+
+
+class ConfirmManyTests(EmailImportBase):
+    URL = "/api/v1/email-import-logs/"
+
+    def setUp(self):
+        super().setUp()
+        from apps.transactions.services import set_merchant_rule
+
+        set_merchant_rule(self.ws_a, "Supermercado", self.category_a)
+
+    def review(self, log):
+        return self.client.get(f"{self.URL}{log.id}/").data["needs_review"]
+
+    def confirm_many(self, *logs):
+        return self.client.post(
+            f"{self.URL}confirm-many/",
+            {"items": [{"id": str(x.id), "category": str(self.category_a.id)} for x in logs]},
+            format="json",
+        )
+
+    def test_needs_review_says_why(self):
+        self.assertIsNone(self.review(self._pending()))
+        self.assertEqual(self.review(self._pending(extracted_amount=None)), "data")
+        self.assertEqual(self.review(self._pending(wallet=None)), "wallet")
+        self.assertEqual(self.review(self._pending(extracted_merchant="NUEVO")), "category")
+        private = Wallet.objects.create(
+            workspace=self.ws_a, name="De Bob", visibility="private", owner=self.bob
+        )
+        self.assertEqual(self.review(self._pending(wallet=private)), "wallet")
+        Transaction.objects.create(
+            wallet=self.account_a, category=self.category_a, amount="123.45", date="2026-01-21"
+        )
+        self.assertEqual(self.review(self._pending()), "duplicate")
+
+    def test_confirms_the_good_ones_and_skips_the_rest(self):
+        good = self._pending()
+        twin = self._pending()
+        other = self._pending(extracted_amount="10")
+        no_wallet = self._pending(extracted_amount="20", wallet=None)
+        foreign = self._pending(workspace=self.ws_b, wallet=self.account_b)
+        resp = self.confirm_many(good, twin, other, no_wallet, foreign)
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertEqual([str(i) for i in resp.data["confirmed"]], [str(good.id), str(other.id)])
+        self.assertEqual(len(resp.data["skipped"]), 3)
+        self.assertEqual(Transaction.objects.count(), 2)
+        good.refresh_from_db()
+        self.assertEqual(good.status, EmailImportLog.STATUS_CONFIRMED)
+        self.assertEqual(good.resulting_transaction.created_by, self.alice)
+        # Repetir el envío no crea nada.
+        self.assertEqual(self.confirm_many(good, other).data["confirmed"], [])
+        self.assertEqual(Transaction.objects.count(), 2)
+
+    def test_rejects_a_category_from_another_workspace(self):
+        foreign = Category.objects.create(workspace=self.ws_b, name="X", type="expense")
+        resp = self.client.post(
+            f"{self.URL}confirm-many/",
+            {"items": [{"id": str(self._pending().id), "category": str(foreign.id)}]},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(Transaction.objects.count(), 0)
+
+    def test_confirming_can_create_or_change_the_rule(self):
+        cafe = Category.objects.create(
+            workspace=self.ws_a, name="Café", type="expense", parent=self.group_a
+        )
+        log = self._pending(extracted_merchant="SUPERMERCADO 12")
+        resp = self.client.post(
+            f"{self.URL}{log.id}/confirm/",
+            {"category": str(cafe.id), "rule_merchant": "Supermercado"},
+        )
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertEqual((resp.data["suggested_category_name"], resp.data["suggested_by"]), ("Café", "rule"))
+
+    def test_listing_does_not_reread_the_rules_for_each_email(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        for n in range(4):
+            self._pending(extracted_amount=n + 1)
+        with CaptureQueriesContext(connection) as ctx:
+            self.client.get(self.URL)
+        self.assertEqual(sum("transactions_merchantrule" in q["sql"] for q in ctx), 1)

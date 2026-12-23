@@ -10,6 +10,16 @@ de la del frontend (`moneyapp`, que tiene su propio changelog).
 Para "qué falta"/planeamiento ver `ROADMAP.md`. Este archivo es sólo lo que
 ya se envió.
 
+## [1.16.0] - 2026-12-22
+
+### Agregado
+- Reglas por comercio (`/merchant-rules/`): «Uber siempre va a Transporte». Ganan al
+  historial al sugerir categoría en correos, Atajos, recibos y estados de cuenta. No
+  cambian transacciones ya registradas. Se incluyen en el respaldo.
+- `POST /email-import-logs/confirm-many/`: confirma varias importaciones a la vez.
+- Cada importación dice de dónde sale su categoría (`suggested_by`) y si hace falta
+  revisarla (`needs_review`). `confirm/` acepta `rule_merchant` para crear la regla.
+
 ## [1.15.0] - 2026-12-22
 
 ### Agregado
