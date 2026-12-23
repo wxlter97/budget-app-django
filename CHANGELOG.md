@@ -10,6 +10,12 @@ de la del frontend (`moneyapp`, que tiene su propio changelog).
 Para "qué falta"/planeamiento ver `ROADMAP.md`. Este archivo es sólo lo que
 ya se envió.
 
+## [1.12.2] - 2026-12-22
+
+### Corregido
+- Correos de compra de Siman: ya se pueden leer. Llegaban con partes en
+  negrita y fallaban todos.
+
 ## [1.12.1] - 2026-12-22
 
 ### Seguridad

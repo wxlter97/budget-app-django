@@ -6,6 +6,9 @@ SIMAN (tarjeta Credisiman) -- notificación de compra:
     compra por USD 3.99 en Almacenes Siman 0000 SV.
     En caso de que usted no haya generado esta transacción...
 
+Llega con partes en negrita, que en texto plano son
+asteriscos sueltos en medio de la frase; `plain_text` los quita.
+
 OJO: este correo NO trae fecha ni hora de la compra en ningún lado -- se
 usa la fecha de HOY (cuando se procesa el correo) como aproximación, ya que
 esta notificación llega prácticamente al instante de la compra. Si alguna
@@ -18,7 +21,7 @@ from decimal import Decimal, InvalidOperation
 
 from django.utils import timezone
 
-from .base import ParsedEmail, ParseError
+from .base import ParsedEmail, ParseError, plain_text
 from .registry import register
 
 _LINE = re.compile(
@@ -30,7 +33,7 @@ _LINE = re.compile(
 
 @register("siman")
 def parse(subject: str, text: str, sender: str) -> ParsedEmail:
-    match = _LINE.search(text or "")
+    match = _LINE.search(plain_text(text))
     if not match:
         raise ParseError("el cuerpo no coincide con el formato de compra de SIMAN/Credisiman")
 
