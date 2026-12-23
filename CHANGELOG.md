@@ -10,6 +10,15 @@ de la del frontend (`moneyapp`, que tiene su propio changelog).
 Para "qué falta"/planeamiento ver `ROADMAP.md`. Este archivo es sólo lo que
 ya se envió.
 
+## [1.15.0] - 2026-12-22
+
+### Agregado
+- `GET /reports/forecast/`: con cuánto cierra el mes a este ritmo y cuánto se puede
+  gastar por día, a partir del saldo, lo que se debe en tarjetas, los recurrentes, las
+  cuotas, las metas de ahorro y el gasto diario de los últimos 30 días.
+- `GET /reports/savings-plan/`: cuánto apartar este mes para cada cartera de ahorro con
+  meta, según su fecha o su aportación mensual.
+
 ## [1.14.0] - 2026-12-22
 
 ### Agregado

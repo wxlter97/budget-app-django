@@ -15,8 +15,8 @@ from apps.common.api import AtomicOnlyForWritesMixin, HasWorkspaceMembership, Wo
 from . import services
 from .models import MonthlySnapshot
 
-def _Money():
-    return serializers.DecimalField(max_digits=16, decimal_places=2, read_only=True)
+def _Money(**kwargs):
+    return serializers.DecimalField(max_digits=16, decimal_places=2, read_only=True, **kwargs)
 
 
 class MonthlySnapshotSerializer(serializers.ModelSerializer):
@@ -425,3 +425,56 @@ class CanAffordView(_BaseReportView):
             request.workspace, request.user, params.validated_data["amount"], category=category
         )
         return Response(CanAffordSerializer(data).data)
+
+
+class MonthForecastSerializer(serializers.Serializer):
+    base_currency = serializers.CharField()
+    month_end = serializers.DateField()
+    days_left = serializers.IntegerField()
+    available = _Money()
+    income = _Money()
+    bills = _Money()
+    savings = _Money()
+    daily_pace = _Money(allow_null=True)
+    everyday = _Money(allow_null=True)
+    unusual_count = serializers.IntegerField()
+    closing = _Money(allow_null=True)
+    safe_daily = _Money()
+    safe_daily_basis = serializers.ChoiceField(choices=["balance", "budget"])
+
+
+class MonthForecastView(_BaseReportView):
+    """Con cuánto cierra el mes a este ritmo y cuánto se puede gastar por día."""
+
+    @extend_schema(responses=MonthForecastSerializer)
+    def get(self, request):
+        from . import planning
+
+        data = planning.month_forecast(request.workspace, request.user)
+        return Response(MonthForecastSerializer(data).data)
+
+
+class SavingsPlanSerializer(serializers.Serializer):
+    wallet = serializers.UUIDField()
+    name = serializers.CharField()
+    currency = serializers.CharField()
+    goal_amount = _Money()
+    goal_date = serializers.DateField(allow_null=True)
+    balance = _Money()
+    status = serializers.ChoiceField(choices=["active", "reached", "overdue", "no_plan"])
+    basis = serializers.ChoiceField(choices=["date", "contribution"], allow_null=True)
+    months_left = serializers.IntegerField(allow_null=True)
+    monthly = _Money(allow_null=True)
+    contributed = _Money()
+    pending = _Money(allow_null=True)
+
+
+class SavingsPlanView(_BaseReportView):
+    """Cuánto apartar este mes para cada cartera de ahorro con meta."""
+
+    @extend_schema(responses=SavingsPlanSerializer(many=True))
+    def get(self, request):
+        from . import planning
+
+        data = planning.savings_plans(request.workspace, request.user)
+        return Response(SavingsPlanSerializer(data, many=True).data)

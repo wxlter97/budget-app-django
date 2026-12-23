@@ -1,5 +1,5 @@
 """Reportes para decidir: quién gastó cuánto en un presupuesto compartido,
-"¿me alcanza?" antes de una compra y el resumen de la semana.
+"¿me alcanza?" antes de una compra, el resumen de la semana y cómo cierra el mes.
 
 Van aparte de `services.py` (que ya es largo y es sobre todo cierre de mes e
 insights) pero usan las mismas piezas: `visible_transactions` para respetar
@@ -8,13 +8,16 @@ las carteras privadas, `budget_vs_actual` para el presupuesto y
 """
 import datetime as dt
 from decimal import Decimal
+from statistics import median
 
 from django.db.models import Q
 from django.utils import timezone
 
+from apps.accounts.models import Wallet
+from apps.accounts.services import goal_plan, installment_status
 from apps.common import periods
-from apps.transactions.models import Category, Transaction
-from apps.transactions.services import visible_transactions
+from apps.transactions.models import Category, InstallmentPurchase, Transaction
+from apps.transactions.services import EXPENSE_Q, visible_transactions
 from apps.workspaces.currency import convert, get_rate_map
 from apps.workspaces.models import Membership
 
@@ -262,4 +265,174 @@ def weekly_summary(workspace, user, today=None):
         "top_category_name": top_category_name,
         "top_category_amount": top_amount,
         "over_budget": over_budget,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Cómo cierra el mes
+# ---------------------------------------------------------------------------
+PACE_DAYS = 30
+PACE_MIN_DAYS = 7
+
+
+def _is_visible(wallet, user):
+    return wallet.visibility == Wallet.VISIBILITY_SHARED or wallet.owner_id == user.id
+
+
+def _daily_pace(workspace, user, wallet_ids, rate_map, today):
+    """Gasto diario típico: el promedio de los últimos `PACE_DAYS` días completos.
+
+    Sólo el día a día. Quedan fuera los recurrentes y las compras a plazo (la
+    proyección los suma aparte), lo marcado fuera de presupuesto o por reembolsar,
+    y las compras excepcionales: una refrigeradora no se compra todos los días.
+    Es excepcional la que pasa 10 veces la mediana y un cuarto del total.
+
+    Devuelve `(ritmo, excepcionales)`; el ritmo es `None` sin una semana de historial.
+    """
+    mine = visible_transactions(workspace, user).filter(wallet__in=wallet_ids)
+    first = mine.order_by("date").values_list("date", flat=True).first()
+    days = min(PACE_DAYS, (today - first).days) if first else 0
+    if days < PACE_MIN_DAYS:
+        return None, 0
+    rows = (
+        mine.filter(EXPENSE_Q, date__gte=today - dt.timedelta(days=days), date__lt=today)
+        .filter(counts_toward_budget=True, is_refundable=False, is_recurring=False)
+        .exclude(source__in=[Transaction.SOURCE_RECURRING, Transaction.SOURCE_INSTALLMENT])
+        .values_list("amount", "currency")
+    )
+    amounts = [a for a in (convert(amount, cur, rate_map) for amount, cur in rows) if a is not None]
+    total = sum(amounts, ZERO)
+    unusual = []
+    if len(amounts) >= 10:
+        typical = median(amounts)
+        unusual = [a for a in amounts if a > typical * 10 and a > total / 4]
+    return (total - sum(unusual, ZERO)) / days, len(unusual)
+
+
+def savings_plans(workspace, user, today=None):
+    """El plan del mes (`goal_plan`) de cada cartera de ahorro con meta."""
+    wallets = Wallet.objects.filter(
+        workspace=workspace, purpose=Wallet.PURPOSE_SAVINGS, is_archived=False,
+        goal_amount__gt=0,
+    )
+    return [goal_plan(w, today=today) for w in wallets if _is_visible(w, user)]
+
+
+def month_forecast(workspace, user, today=None):
+    """Con cuánto se cierra el mes a este ritmo y cuánto se puede gastar por día.
+
+        cierre = disponible + por entrar - pagos - ahorro - ritmo x días que faltan
+
+    `available` es el dinero propio de hoy: carteras de gasto menos lo que se debe en
+    tarjetas. Por eso pagar la tarjeta no cambia el cierre, y gastar con ella sí. Una
+    compra a plazo carga su total a la tarjeta el primer día: se descuentan las cuotas
+    que aún no vencen y las de este mes entran en `bills`.
+
+    `safe_daily` reparte lo que queda entre los días que faltan, contando hoy. Con
+    presupuesto manda lo más estricto de los dos (`safe_daily_basis`).
+    """
+    today = today or timezone.localdate()
+    start, end = _month_bounds(today.year, today.month)
+    days_left = (end - today).days + 1
+    rate_map = get_rate_map(workspace)
+
+    wallets = {
+        w.id: w for w in Wallet.objects.filter(workspace=workspace) if _is_visible(w, user)
+    }
+    pool = {
+        w.id for w in wallets.values()
+        if w.kind == Wallet.KIND_CREDIT or w.purpose == Wallet.PURPOSE_SPENDING
+    }
+
+    def base(amount, wallet_id):
+        return convert(amount, wallets[wallet_id].currency, rate_map) or ZERO
+
+    available = sum((base(wallets[i].current_balance, i) for i in pool), ZERO)
+    for purchase in InstallmentPurchase.objects.filter(wallet__in=pool):
+        status = installment_status(purchase, as_of=today)
+        available += base(status["remaining_amount"], purchase.wallet_id)
+
+    income = bills = savings = budget_committed = ZERO
+    scheduled_savings = {}
+    savings_categories = set(
+        Category.objects.filter(workspace=workspace, is_savings=True).values_list("id", flat=True)
+    )
+    period_start = periods.period_start(today, workspace.budget_period, workspace.week_start_day)
+    period_end = periods.period_end(period_start, workspace.budget_period)
+
+    # Desde el día 1: un recurrente vencido que todavía no se registró sigue pendiente.
+    for item in upcoming_scheduled(workspace, user, until=max(end, period_end), since=start):
+        kind, source, target = item["kind"], item["wallet"], item["to_wallet"]
+        if source not in wallets:
+            continue
+        amount = base(item["amount"], source)
+        is_saving = item["category"] in savings_categories
+        if (
+            kind == "recurring" and item["type"] == "expense" and not is_saving
+            and item["date"] <= period_end
+        ):
+            budget_committed += amount
+        if item["date"] > end:
+            continue
+        if kind == "debt_due":
+            if wallets[source].current_balance < 0:
+                bills += amount
+        elif kind == "installment":
+            bills += amount
+        elif kind != "recurring":
+            continue  # Pago de tarjeta: lo que se debe ya está restado en `available`.
+        elif item["type"] == "transfer":
+            if source in pool and target not in pool:
+                if target in wallets and wallets[target].purpose == Wallet.PURPOSE_SAVINGS:
+                    savings += amount
+                    scheduled_savings[target] = scheduled_savings.get(target, ZERO) + amount
+                else:
+                    bills += amount
+            elif target in pool and source not in pool:
+                income += amount
+        elif source not in pool:
+            continue
+        elif item["type"] == "income":
+            income += amount
+        elif is_saving:
+            savings += amount
+        else:
+            bills += amount
+
+    # Lo que falta apartar para las metas, sin repetir lo ya programado.
+    for plan in savings_plans(workspace, user, today=today):
+        if plan["pending"]:
+            pending = base(plan["pending"], plan["wallet"])
+            savings += max(ZERO, pending - scheduled_savings.get(plan["wallet"], ZERO))
+
+    pace, unusual = _daily_pace(workspace, user, pool, rate_map, today)
+    free = available + income - bills - savings
+    everyday = None if pace is None else pace * (days_left - 1)
+    closing = None if pace is None else free - everyday
+
+    safe_daily, basis = free / days_left, "balance"
+    report = budget_vs_actual(workspace, user, period_start)
+    budgeted = sum(
+        (r["budgeted"] + r["provision"] for r in report["rows"] if not r["is_savings"]), ZERO
+    )
+    if budgeted > 0:
+        left = budgeted - report["totals"]["spent"] - budget_committed
+        by_budget = left / ((period_end - today).days + 1)
+        if by_budget < safe_daily:
+            safe_daily, basis = by_budget, "budget"
+
+    return {
+        "base_currency": workspace.base_currency,
+        "month_end": end,
+        "days_left": days_left,
+        "available": available,
+        "income": income,
+        "bills": bills,
+        "savings": savings,
+        "daily_pace": pace,
+        "everyday": everyday,
+        "unusual_count": unusual,
+        "closing": closing,
+        "safe_daily": max(ZERO, safe_daily),
+        "safe_daily_basis": basis,
     }

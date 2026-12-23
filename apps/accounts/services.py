@@ -16,7 +16,7 @@ import math
 from collections import defaultdict
 from datetime import date as date_cls
 from datetime import timedelta
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, ROUND_UP, Decimal
 
 from dateutil.relativedelta import relativedelta
 from django.db.models import Case, DecimalField, F, Q, Sum, When
@@ -408,6 +408,63 @@ def goal_projection(wallet, months=6):
         "months_to_goal": months_to_goal,
         "projected_date": projected_date,
         "on_track": on_track,
+    }
+
+
+def goal_plan(wallet, today=None):
+    """Cuánto hay que apartar ESTE mes para llegar a la meta de una cartera de
+    ahorro (`goal_projection` responde lo contrario: cuándo se llega a este ritmo).
+
+    Con fecha, reparte lo que faltaba al empezar el mes entre los meses que quedan,
+    contando el actual y el de la fecha. Partir del saldo inicial del mes deja fija la
+    cuota mientras se va cumpliendo. Sin fecha usa la aportación mensual elegida.
+
+    `status`: "active", "reached", "overdue" (la fecha ya pasó) o "no_plan" (sin
+    fecha ni aportación). En los tres últimos `monthly` y `pending` son `None`.
+    """
+    from apps.transactions.models import Transaction
+
+    today = today or timezone.localdate()
+    incoming = Q(to_wallet=wallet, type=Transaction.TYPE_TRANSFER) | Q(
+        wallet=wallet, type=Transaction.TYPE_INCOME
+    )
+    contributed = Transaction.objects.filter(
+        Q(wallet=wallet) | Q(to_wallet=wallet), date__gte=today.replace(day=1)
+    ).aggregate(
+        net=Sum(Case(When(incoming, then=F("amount")), default=-F("amount"), output_field=_MONEY))
+    )["net"] or Decimal("0")
+
+    missing = wallet.goal_amount - (wallet.current_balance - contributed)
+    monthly = months_left = basis = None
+    if wallet.current_balance >= wallet.goal_amount:
+        status = "reached"
+    elif wallet.goal_date and wallet.goal_date < today:
+        status = "overdue"
+    elif wallet.goal_date:
+        status, basis = "active", "date"
+        months_left = (
+            (wallet.goal_date.year - today.year) * 12 + wallet.goal_date.month - today.month + 1
+        )
+        monthly = (missing / months_left).quantize(Decimal("0.01"), rounding=ROUND_UP)
+    elif wallet.monthly_contribution:
+        status, basis = "active", "contribution"
+        monthly = min(wallet.monthly_contribution, missing)
+    else:
+        status = "no_plan"
+
+    return {
+        "wallet": wallet.id,
+        "name": wallet.name,
+        "currency": wallet.currency,
+        "goal_amount": wallet.goal_amount,
+        "goal_date": wallet.goal_date,
+        "balance": wallet.current_balance,
+        "status": status,
+        "basis": basis,
+        "months_left": months_left,
+        "monthly": monthly,
+        "contributed": contributed,
+        "pending": None if monthly is None else max(Decimal("0"), monthly - contributed),
     }
 
 
