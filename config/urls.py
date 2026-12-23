@@ -30,6 +30,8 @@ from apps.reports.api import (
     CategoryTrendsView,
     DashboardSummaryView,
     MemberSpendingView,
+    MonthForecastView,
+    SavingsPlanView,
     NetWorthView,
     ScheduledView,
 )
@@ -82,6 +84,8 @@ api_v1_patterns = [
     path("reports/scheduled/", ScheduledView.as_view(), name="report-scheduled"),
     path("reports/members/", MemberSpendingView.as_view(), name="report-members"),
     path("reports/can-afford/", CanAffordView.as_view(), name="report-can-afford"),
+    path("reports/forecast/", MonthForecastView.as_view(), name="report-forecast"),
+    path("reports/savings-plan/", SavingsPlanView.as_view(), name="report-savings-plan"),
     path("gamification/summary/", GamificationSummaryView.as_view(), name="gamification-summary"),
     path("dashboard/balance/", DashboardBalanceView.as_view(), name="dashboard-balance"),
     path(
