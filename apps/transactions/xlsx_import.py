@@ -152,7 +152,7 @@ def _parse_date(value):
     try:
         return dt.date.fromisoformat(text)
     except ValueError:
-        raise RowError(f"fecha inválida: «{value}» (usa AAAA-MM-DD).")
+        raise RowError(f"fecha inválida: «{value}» (usá AAAA-MM-DD).")
 
 
 def _parse_amount(value):
@@ -208,7 +208,7 @@ def row_to_payload(values: tuple, wallets_by_name: dict, categories_by_name: dic
     type_label = _cell_text(tipo).lower()
     txn_type = TYPE_BY_LABEL.get(type_label)
     if txn_type is None:
-        raise RowError(f"tipo inválido: «{tipo}» (usa gasto, ingreso o transferencia).")
+        raise RowError(f"tipo inválido: «{tipo}» (usá gasto, ingreso o transferencia).")
 
     date = _parse_date(fecha)
     amount = _parse_amount(monto)

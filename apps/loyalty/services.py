@@ -271,7 +271,7 @@ def redeem(*, workspace, wallet, program, quantity: Decimal, date=None, note="",
         raise ValidationError({"quantity": "Tiene que ser mayor a cero."})
     available = available_for(workspace, wallet.id, program.id)
     if quantity > available:
-        raise ValidationError({"quantity": f"Sólo tienes {available} disponible."})
+        raise ValidationError({"quantity": f"Sólo tenés {available} disponible."})
 
     if cash_value is None:
         if program.kind == LoyaltyProgram.KIND_CASHBACK:
@@ -320,7 +320,7 @@ def update_movement(movement: LoyaltyMovement, *, quantity=None, date=None, note
     un ingreso detrás: se deshace y se vuelve a hacer)."""
     if quantity is not None:
         if movement.kind != LoyaltyMovement.KIND_ADJUST:
-            raise ValidationError({"quantity": "Un canje no se edita: deshazlo y vuelve a canjear."})
+            raise ValidationError({"quantity": "Un canje no se edita: deshacelo y volvé a canjear."})
         if quantity == 0:
             raise ValidationError({"quantity": "El ajuste no puede ser cero."})
         others = available_for(movement.workspace, movement.wallet_id, movement.program_id) - movement.delta

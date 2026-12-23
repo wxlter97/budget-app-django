@@ -267,7 +267,7 @@ class MembershipSerializer(serializers.ModelSerializer):
             new_role = attrs.get("role", self.instance.role)
             if new_role != Membership.ROLE_OWNER and self._is_last_owner(workspace):
                 raise serializers.ValidationError(
-                    {"role": "No puedes quitar el último owner del workspace."}
+                    {"role": "No podés quitar el último owner del workspace."}
                 )
         return attrs
 
@@ -342,7 +342,7 @@ class MembershipViewSet(WorkspaceScopedViewSet):
         ):
             from rest_framework.exceptions import ValidationError
 
-            raise ValidationError("No puedes expulsar al último owner del workspace.")
+            raise ValidationError("No podés expulsar al último owner del workspace.")
         instance.soft_delete()
 
     def get_permissions(self):
