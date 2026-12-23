@@ -94,6 +94,36 @@ class Tag(BaseModel):
         return self.name
 
 
+class MerchantRule(BaseModel):
+    """"Uber siempre va a Transporte": la categoría de un comercio, elegida a mano.
+    Gana al historial al sugerir categoría (ver `services.suggest_category`).
+
+    `key` es `merchant` normalizado (`services.merchant_key`) y es lo que se compara."""
+
+    workspace = models.ForeignKey(Workspace, on_delete=models.CASCADE, related_name="merchant_rules")
+    merchant = models.CharField(max_length=100)
+    key = models.CharField(max_length=100, editable=False)
+    category = models.ForeignKey(Category, on_delete=models.CASCADE, related_name="merchant_rules")
+
+    class Meta:
+        ordering = ["merchant"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["workspace", "key"], condition=models.Q(is_deleted=False),
+                name="unique_merchant_rule_per_workspace",
+            ),
+        ]
+
+    def save(self, *args, **kwargs):
+        from .services import merchant_key
+
+        self.key = merchant_key(self.merchant)
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.merchant} → {self.category}"
+
+
 class Transaction(BaseModel):
     TYPE_INCOME = "income"
     TYPE_EXPENSE = "expense"

@@ -7,6 +7,7 @@ from .models import (
     CategoryBudget,
     CategoryProvision,
     InstallmentPurchase,
+    MerchantRule,
     RecurringExpense,
     RecurringSuggestionDismissal,
     Tag,
@@ -20,6 +21,13 @@ class CategoryAdmin(BaseModelAdmin):
     list_filter = ("type", "category_type")
     search_fields = ("name", "workspace__name")
     raw_id_fields = ("workspace", "parent", "category_type")
+
+
+@admin.register(MerchantRule)
+class MerchantRuleAdmin(BaseModelAdmin):
+    list_display = ("merchant", "category", "workspace")
+    search_fields = ("merchant", "workspace__name")
+    raw_id_fields = ("workspace", "category")
 
 
 @admin.register(Tag)

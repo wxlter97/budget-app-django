@@ -8,7 +8,10 @@ transacciones por cuota -- `installment_amounts` solo calcula montos para el
 estado de cuenta (ver `apps.accounts.services.installment_status`).
 """
 import datetime as dt
+import re
+import unicodedata
 from collections import defaultdict
+from dataclasses import dataclass
 from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal
 
 from django.db import transaction as db_transaction
@@ -17,7 +20,14 @@ from django.utils import timezone
 from dateutil.relativedelta import relativedelta
 from rest_framework.exceptions import ValidationError
 
-from .models import Category, Person, RecurringExpense, Transaction, TransactionShare
+from .models import (
+    Category,
+    MerchantRule,
+    Person,
+    RecurringExpense,
+    Transaction,
+    TransactionShare,
+)
 
 # Qué archivo vale como recibo. Vive acá y no en la vista porque hay dos
 # puertas por las que entra el mismo archivo — subirlo a una transacción
@@ -31,23 +41,53 @@ RECEIPT_CONTENT_TYPES = {
 }
 
 
-def guess_category_by_merchant(*, workspace, txn_type, merchant):
-    """
-    Adivina la ``Category`` más probable para un comercio, mirando cómo se
-    categorizó ese mismo comercio antes: la categoría más frecuente entre
-    transacciones pasadas del workspace cuya descripción lo contenga.
-    ``None`` si no hay comercio o no hay historial suficiente.
+def merchant_key(text):
+    """Para comparar comercios: sin tildes, mayúsculas ni signos ("UBER *TRIP" → "uber trip")."""
+    plain = unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode().lower()
+    return " ".join(re.findall(r"[a-z0-9]+", plain))[:100].strip()
 
-    Usado por el alta rápida de Apple Shortcuts (``apps.quickadd``) y por la
-    confirmación de importación de correos bancarios (``apps.email_import``)
-    -- mismo comercio, misma forma de adivinar en los dos lugares.
-    """
+
+def merchant_rules(workspace):
+    """Las reglas vigentes, de la más específica a la más general: con "uber" y
+    "uber eats", un "UBER EATS" cae en la segunda."""
+    rules = MerchantRule.objects.filter(
+        workspace=workspace, category__is_deleted=False
+    ).select_related("category")
+    return sorted(rules, key=lambda r: -len(r.key))
+
+
+def set_merchant_rule(workspace, merchant, category):
+    """Crea la regla de ese comercio, o le cambia la categoría si ya existe."""
+    rule = MerchantRule.objects.filter(workspace=workspace, key=merchant_key(merchant)).first()
+    rule = rule or MerchantRule(workspace=workspace)
+    rule.merchant, rule.category = merchant.strip(), category
+    rule.save()
+    return rule
+
+
+@dataclass
+class CategorySuggestion:
+    category: Category | None = None
+    source: str | None = None  # "rule" o "history"
+    # Alcanza para registrar sin que nadie la revise: una regla, o un historial
+    # de al menos dos compras donde casi siempre se eligió la misma.
+    is_clear: bool = False
+
+
+def suggest_category(*, workspace, txn_type, merchant, rules=None):
+    """La categoría más probable para un comercio: primero las reglas del usuario y
+    después cómo se categorizó antes (la más frecuente entre las transacciones cuya
+    descripción lo contiene). `rules` evita releerlas al sugerir para una lista."""
+    key = merchant_key(merchant)
     if not merchant:
-        return None
+        return CategorySuggestion()
 
-    assignable = Category.objects.filter(workspace=workspace, type=txn_type, parent__isnull=False)
+    for rule in merchant_rules(workspace) if rules is None else rules:
+        # Desde el inicio de una palabra: "cola" no es "Chocolate".
+        if rule.category.type == txn_type and f" {rule.key}" in f" {key}":
+            return CategorySuggestion(rule.category, "rule", True)
 
-    best = (
+    counts = list(
         Transaction.objects.filter(
             wallet__workspace=workspace,
             type=txn_type,
@@ -57,11 +97,22 @@ def guess_category_by_merchant(*, workspace, txn_type, merchant):
         .values("category")
         .annotate(n=Count("category"))
         .order_by("-n")
-        .first()
     )
-    if not best:
-        return None
-    return assignable.filter(pk=best["category"]).first()
+    if not counts:
+        return CategorySuggestion()
+    best = counts[0]
+    category = Category.objects.filter(
+        workspace=workspace, type=txn_type, parent__isnull=False, pk=best["category"]
+    ).first()
+    if category is None:
+        return CategorySuggestion()
+    total = sum(c["n"] for c in counts)
+    return CategorySuggestion(category, "history", best["n"] >= 2 and best["n"] >= total * 0.8)
+
+
+def guess_category_by_merchant(*, workspace, txn_type, merchant):
+    """Sólo la categoría de `suggest_category`, o ``None``."""
+    return suggest_category(workspace=workspace, txn_type=txn_type, merchant=merchant).category
 
 
 def visible_transactions(workspace, user):
