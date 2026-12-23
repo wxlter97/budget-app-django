@@ -240,6 +240,7 @@ def export_backup(workspace):
                 "type": c.type,
                 "sort_order": c.sort_order,
                 "rollover_surplus": c.rollover_surplus,
+                "is_savings": c.is_savings,
                 "parent": str(c.parent_id) if c.parent_id else None,
             }
             for c in categories
@@ -552,6 +553,7 @@ def import_backup(workspace, data, requesting_user):
                 type=row["type"],
                 sort_order=_coalesce(row, "sort_order", 0),
                 rollover_surplus=_coalesce(row, "rollover_surplus", True),
+                is_savings=_coalesce(row, "is_savings", False),
             )
             for row in cat_rows
         ]

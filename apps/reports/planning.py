@@ -9,6 +9,7 @@ las carteras privadas, `budget_vs_actual` para el presupuesto y
 import datetime as dt
 from decimal import Decimal
 
+from django.db.models import Q
 from django.utils import timezone
 
 from apps.common import periods
@@ -17,7 +18,7 @@ from apps.transactions.services import visible_transactions
 from apps.workspaces.currency import convert, get_rate_map
 from apps.workspaces.models import Membership
 
-from .services import _OUTFLOW_Q, budget_vs_actual, upcoming_scheduled
+from .services import _OUTFLOW_Q, budget_vs_actual, savings_net, upcoming_scheduled
 
 ZERO = Decimal("0")
 
@@ -86,12 +87,17 @@ def member_spending(workspace, user, year, month):
     }
 
 
-def _committed_until(workspace, user, until):
+def _committed_until(workspace, user, until, include_savings=False):
     """Gastos programados (recurrentes y cuotas) desde hoy hasta `until` que
     todavía no se registraron. No entran el pago de tarjeta ni el vencimiento
     de una deuda: eso es pagar algo que ya se gastó, no gasto nuevo."""
     total = ZERO
+    savings = set(
+        Category.objects.filter(workspace=workspace, is_savings=True).values_list("id", flat=True)
+    )
     for item in upcoming_scheduled(workspace, user, until=until):
+        if not include_savings and item["category"] in savings:
+            continue
         if item["kind"] in ("recurring", "installment") and item["type"] == "expense":
             total += item["amount"]
     return total
@@ -134,7 +140,10 @@ def can_afford(workspace, user, amount, category=None, today=None):
             "has_budget": budgeted > 0,
         }
 
-    total_budgeted = sum((r["budgeted"] + r["provision"] for r in report["rows"]), ZERO)
+    # Sin las metas de ahorro: `totals` tampoco las trae.
+    total_budgeted = sum(
+        (r["budgeted"] + r["provision"] for r in report["rows"] if not r["is_savings"]), ZERO
+    )
     if total_budgeted > 0:
         basis = "budget"
         available = total_budgeted - report["totals"]["spent"] - committed
@@ -145,21 +154,20 @@ def can_afford(workspace, user, amount, category=None, today=None):
         start, end = _month_bounds(today.year, today.month)
         rate_map = get_rate_map(workspace)
         income = expense = ZERO
-        for t in (
-            visible_transactions(workspace, user)
-            .filter(date__gte=start, date__lte=end)
-            .values("type", "amount", "currency", "category_id")
+        month = visible_transactions(workspace, user).filter(date__gte=start, date__lte=end)
+        for t in month.filter(Q(type=Transaction.TYPE_INCOME) | _OUTFLOW_Q).values(
+            "type", "amount", "currency"
         ):
             value = convert(t["amount"], t["currency"], rate_map)
             if value is None:
                 continue
             if t["type"] == Transaction.TYPE_INCOME:
                 income += value
-            elif t["type"] == Transaction.TYPE_EXPENSE or (
-                t["type"] == Transaction.TYPE_TRANSFER and t["category_id"]
-            ):
+            else:
                 expense += value
-        committed = _committed_until(workspace, user, end)
+        # Lo ahorrado no se gastó, pero ya no está disponible para gastar.
+        expense += savings_net(month, rate_map)
+        committed = _committed_until(workspace, user, end, include_savings=True)
         available = income - expense - committed
         reference = income
 
@@ -241,7 +249,7 @@ def weekly_summary(workspace, user, today=None):
     over_budget = [
         r["category_name"]
         for r in report["rows"]
-        if (r["budgeted"] + r["provision"]) > 0 and r["spent"] > r["budgeted"] + r["provision"]
+        if not r["is_savings"] and (r["budgeted"] + r["provision"]) > 0 and r["spent"] > r["budgeted"] + r["provision"]
     ]
 
     change_pct = float((total - prev_total) / prev_total * 100) if prev_total > 0 else None

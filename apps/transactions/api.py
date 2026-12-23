@@ -72,7 +72,8 @@ class CategorySerializer(serializers.ModelSerializer):
         model = Category
         fields = (
             "id", "name", "icon", "color", "type", "parent", "sort_order",
-            "category_type", "rollover_surplus", "is_group", "usage_count", "created_at",
+            "category_type", "rollover_surplus", "is_savings", "is_group", "usage_count",
+            "created_at",
             "updated_at",
         )
         read_only_fields = ("id", "is_group", "usage_count", "created_at", "updated_at")
@@ -104,11 +105,25 @@ class CategorySerializer(serializers.ModelSerializer):
             )
         if parent is not None:
             attrs.setdefault("type", parent.type if not self.instance else self.instance.type)
+        # Dentro de un grupo de ahorro todo es ahorro; un ingreso nunca lo es.
+        if parent is not None and parent.is_savings:
+            attrs["is_savings"] = True
+        if attrs.get("type", getattr(self.instance, "type", None)) != Category.TYPE_EXPENSE:
+            attrs["is_savings"] = False
         return attrs
 
     def create(self, validated_data):
         validated_data["workspace"] = self.context["workspace"]
         return super().create(validated_data)
+
+    def update(self, instance, validated_data):
+        was_savings = instance.is_savings
+        instance = super().update(instance, validated_data)
+        if instance.is_savings != was_savings and instance.parent_id is None:
+            instance.subcategories.filter(type=Category.TYPE_EXPENSE).update(
+                is_savings=instance.is_savings, updated_at=timezone.now()
+            )
+        return instance
 
 
 class CategoryReorderSerializer(serializers.Serializer):
@@ -261,7 +276,7 @@ class TagViewSet(WorkspaceScopedViewSet):
                     Case(When(type=Transaction.TYPE_INCOME, then=F("amount")), default=Decimal("0"), output_field=_MONEY)
                 ),
                 expense=Sum(
-                    Case(When(type=Transaction.TYPE_EXPENSE, then=F("amount")), default=Decimal("0"), output_field=_MONEY)
+                    Case(When(services.EXPENSE_Q, then=F("amount")), default=Decimal("0"), output_field=_MONEY)
                 ),
                 count=Count("id"),
                 first_date=Min("date"),
@@ -428,6 +443,8 @@ class TransactionSerializer(serializers.ModelSerializer):
     # Sólo poblado en el GASTO ya reembolsado -- el id de esa transacción de
     # ingreso, para poder mostrarla/enlazarla ("reembolsado el 3 sep, $50").
     refund_transaction_id = serializers.SerializerMethodField()
+    # "in" / "out" / null: si aparta dinero en un ahorro o lo saca (ver el modelo).
+    savings_flow = serializers.CharField(read_only=True, allow_null=True)
 
     class Meta:
         model = Transaction
@@ -451,6 +468,7 @@ class TransactionSerializer(serializers.ModelSerializer):
             "is_refunded",
             "refund_of",
             "refund_transaction_id",
+            "savings_flow",
             "split_group",
             "paid_by",
             "paid_by_name",
@@ -849,6 +867,30 @@ class TransactionFilter(filters.FilterSet):
         }
 
 
+# Ingresos, gastos y ahorro de un grupo de transacciones, sumados en la base.
+_COUNTED_Q = (
+    Q(type=Transaction.TYPE_INCOME)
+    | services.EXPENSE_Q
+    | services.SAVINGS_IN_Q
+    | services.SAVINGS_OUT_Q
+)
+_MONEY_SUMS = {
+    "income_sum": Sum("amount", filter=Q(type=Transaction.TYPE_INCOME)),
+    "expenses_sum": Sum("amount", filter=services.EXPENSE_Q),
+    "saved_sum": Sum("amount", filter=services.SAVINGS_IN_Q),
+    "withdrawn_sum": Sum("amount", filter=services.SAVINGS_OUT_Q),
+}
+
+
+def _money_sums(row) -> dict:
+    zero = Decimal("0")
+    return {
+        "income": row["income_sum"] or zero,
+        "expenses": row["expenses_sum"] or zero,
+        "savings": (row["saved_sum"] or zero) - (row["withdrawn_sum"] or zero),
+    }
+
+
 class TransactionViewSet(WorkspaceScopedViewSet):
     """Transacciones del workspace activo (scoping vía wallet__workspace)."""
 
@@ -876,23 +918,14 @@ class TransactionViewSet(WorkspaceScopedViewSet):
 
         Existe porque la lista se pagina: sumar en el cliente sólo lo cargado daría
         un total distinto según cuánto se haya desplazado. Las transferencias no
-        cuentan ni como ingreso ni como gasto (igual que en el cliente).
+        cuentan ni como ingreso ni como gasto (igual que en el cliente); lo que se
+        ahorra va aparte, en `savings` (lo apartado menos lo retirado).
         """
         qs = self.filter_queryset(self.get_queryset()).order_by()
-        rows = (
-            qs.filter(type__in=[Transaction.TYPE_INCOME, Transaction.TYPE_EXPENSE])
-            .values("currency", "type")
-            .annotate(total=Sum("amount"))
-        )
-        by_currency: dict[str, dict[str, Decimal]] = {}
-        for r in rows:
-            entry = by_currency.setdefault(
-                r["currency"], {"income": Decimal("0"), "expenses": Decimal("0")}
-            )
-            entry["income" if r["type"] == Transaction.TYPE_INCOME else "expenses"] += r["total"]
+        rows = qs.filter(_COUNTED_Q).values("currency").annotate(**_MONEY_SUMS)
         return Response([
-            {"currency": c, "income": v["income"], "expenses": v["expenses"]}
-            for c, v in sorted(by_currency.items())
+            {"currency": r["currency"], **_money_sums(r)}
+            for r in sorted(rows, key=lambda r: r["currency"])
         ])
 
     @action(detail=False, methods=["get"])
@@ -904,20 +937,18 @@ class TransactionViewSet(WorkspaceScopedViewSet):
         qs = self.filter_queryset(self.get_queryset()).order_by()
         count = qs.values("id").distinct().count()
         rows = (
-            qs.filter(type__in=[Transaction.TYPE_INCOME, Transaction.TYPE_EXPENSE])
-            .values("category", "currency", "type")
-            .annotate(total=Sum("amount"), n=Count("id", distinct=True))
+            qs.filter(_COUNTED_Q)
+            .values("category", "currency")
+            .annotate(**_MONEY_SUMS, n=Count("id", distinct=True))
         )
-        groups: dict[tuple, dict] = {}
-        for r in rows:
-            key = (r["category"], r["currency"])
-            g = groups.setdefault(key, {
+        groups = [
+            {
                 "category": r["category"], "currency": r["currency"],
-                "income": Decimal("0"), "expenses": Decimal("0"), "count": 0,
-            })
-            g["income" if r["type"] == Transaction.TYPE_INCOME else "expenses"] += r["total"]
-            g["count"] += r["n"]
-        ordered = sorted(groups.values(), key=lambda g: -(g["income"] + g["expenses"]))
+                **_money_sums(r), "count": r["n"],
+            }
+            for r in rows
+        ]
+        ordered = sorted(groups, key=lambda g: -(g["income"] + g["expenses"] + abs(g["savings"])))
         return Response({"count": count, "categories": ordered})
 
     # Definidas en `services` porque el mismo archivo entra también por

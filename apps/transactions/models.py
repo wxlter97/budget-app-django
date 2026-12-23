@@ -54,6 +54,11 @@ class Category(BaseModel):
         default=True,
         verbose_name="acumular sobrante de presupuesto",
     )
+    # Categoría de ahorro (sólo de tipo gasto): lo que se registra acá no se gastó,
+    # sigue siendo del usuario. No suma en los gastos y su presupuesto es una meta:
+    # pasarse es bueno. Las subcategorías de un grupo de ahorro también lo son (lo
+    # sincroniza `CategorySerializer`), así ninguna consulta mira al padre.
+    is_savings = models.BooleanField(default=False, verbose_name="es ahorro")
 
     class Meta:
         ordering = ["sort_order", "name"]
@@ -233,6 +238,21 @@ class Transaction(BaseModel):
                 name="transaction_type_valid",
             ),
         ]
+
+    @property
+    def savings_flow(self) -> str | None:
+        """"in" si aparta dinero, "out" si lo saca de un ahorro, None si no tiene
+        que ver con ahorrar. Misma regla que `services.SAVINGS_IN_Q/SAVINGS_OUT_Q`."""
+        in_savings_category = self.category_id is not None and self.category.is_savings
+        if self.type == self.TYPE_EXPENSE:
+            return "in" if in_savings_category else None
+        if self.type != self.TYPE_TRANSFER or self.to_wallet_id is None:
+            return None
+        leaves = self.wallet.purpose == Wallet.PURPOSE_SAVINGS
+        enters = self.to_wallet.purpose == Wallet.PURPOSE_SAVINGS
+        if leaves:
+            return None if enters else "out"
+        return "in" if enters or in_savings_category else None
 
     def save(self, *args, **kwargs):
         # Siempre la de `wallet` (de donde sale la plata), nunca la que

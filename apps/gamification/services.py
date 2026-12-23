@@ -44,13 +44,14 @@ def _spend_days(workspace, start: date_cls, end: date_cls) -> set:
     """Fechas entre `start` y `end` (inclusive) con al menos un gasto que
     cuenta para el presupuesto."""
     from apps.transactions.models import Transaction
+    from apps.transactions.services import EXPENSE_Q
 
     if start > end:
         return set()
     return set(
         Transaction.objects.filter(
+            EXPENSE_Q,
             wallet__workspace=workspace,
-            type=Transaction.TYPE_EXPENSE,
             counts_toward_budget=True,
             date__gte=start,
             date__lte=end,
@@ -124,6 +125,7 @@ def monthly_savings_percentage(workspace, year: int, month: int) -> Decimal | No
     marcados fuera de presupuesto -- es el ahorro de caja real, no el
     envelope budgeting). `None` sin ingresos ese mes (el % no tiene sentido)."""
     from apps.transactions.models import Transaction
+    from apps.transactions.services import EXPENSE_Q
 
     first = date_cls(year, month, 1)
     last = date_cls(year, month, calendar.monthrange(year, month)[1])
@@ -137,7 +139,7 @@ def monthly_savings_percentage(workspace, year: int, month: int) -> Decimal | No
             Case(When(type=Transaction.TYPE_INCOME, then=F("amount")), default=Decimal("0"), output_field=_MONEY)
         ),
         expense=Sum(
-            Case(When(type=Transaction.TYPE_EXPENSE, then=F("amount")), default=Decimal("0"), output_field=_MONEY)
+            Case(When(EXPENSE_Q, then=F("amount")), default=Decimal("0"), output_field=_MONEY)
         ),
     )
     income = totals["income"] or Decimal("0")

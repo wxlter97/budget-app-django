@@ -8,7 +8,7 @@ from collections import defaultdict
 from decimal import Decimal
 
 from dateutil.relativedelta import relativedelta
-from django.db.models import F, Q
+from django.db.models import Case, F, Q, When
 from django.utils import timezone
 
 from apps.accounts.models import Wallet
@@ -22,7 +22,13 @@ from apps.transactions.models import (
     RecurringExpense,
     Transaction,
 )
-from apps.transactions.services import _advance, visible_transactions
+from apps.transactions.services import (
+    EXPENSE_Q,
+    SAVINGS_IN_Q,
+    SAVINGS_OUT_Q,
+    _advance,
+    visible_transactions,
+)
 from apps.workspaces.currency import convert, get_rate_map
 from apps.workspaces.models import Workspace
 
@@ -88,11 +94,20 @@ def net_worth(workspace) -> Decimal:
     return net_worth_breakdown(workspace)["net"]
 
 
-# Dinero que "sale" y se clasifica: gastos + transferencias con categoría
-# (p. ej. mover a ahorro). No cuenta ingresos ni transferencias sin categoría.
-_OUTFLOW_Q = Q(type=Transaction.TYPE_EXPENSE) | Q(
+# Lo que consume un presupuesto: gastos + transferencias con categoría. Acá sí entra
+# el ahorro: su presupuesto es una meta (ver `budget_vs_actual`).
+_BUDGET_Q = Q(type=Transaction.TYPE_EXPENSE) | Q(
     type=Transaction.TYPE_TRANSFER, category__isnull=False
 )
+# Dinero que se gasta y se clasifica: lo mismo, sin lo que entra o sale de un ahorro.
+_OUTFLOW_Q = _BUDGET_Q & ~SAVINGS_IN_Q & ~SAVINGS_OUT_Q
+
+
+def savings_net(qs, rate_map):
+    """Lo apartado menos lo retirado, en la moneda base."""
+    return _sum_converted(qs.filter(SAVINGS_IN_Q), rate_map) - _sum_converted(
+        qs.filter(SAVINGS_OUT_Q), rate_map
+    )
 
 
 def spending_by_category(workspace, user, year, month, rate_map=None):
@@ -133,6 +148,10 @@ def budget_vs_actual(workspace, user, period_start):
     ``budgeted`` se asume siempre en ``workspace.base_currency`` (el monto
     del presupuesto no está atado a ninguna cartera); ``spent`` se convierte
     desde la moneda de cada transacción -- ver ``apps.workspaces.currency``.
+
+    Las categorías de ahorro vienen marcadas (``is_savings``) y no entran en
+    ``totals``: ahí ``budgeted`` es una meta y ``spent`` lo apartado, que se suman
+    en ``savings``.
     """
     period_end = periods.period_end(period_start, workspace.budget_period)
     rate_map = get_rate_map(workspace)
@@ -156,12 +175,15 @@ def budget_vs_actual(workspace, user, period_start):
     for row in (
         visible_transactions(workspace, user)
         .filter(date__gte=period_start, date__lte=period_end, counts_toward_budget=True)
-        .filter(_OUTFLOW_Q)
-        .values("category", "amount", "currency")
+        .filter(_BUDGET_Q)
+        .annotate(is_withdrawal=Case(When(SAVINGS_OUT_Q, then=True), default=False))
+        .values("category", "category__is_savings", "amount", "currency", "is_withdrawal")
     ):
         converted = convert(row["amount"], row["currency"], rate_map)
         if converted is None:
             continue
+        if row["category__is_savings"] and row["is_withdrawal"]:
+            converted = -converted
         spent[row["category"]] = spent.get(row["category"], Decimal("0")) + converted
     # Sólo las categorías que acumulan: con `rollover_surplus` apagado lo
     # ya acumulado queda guardado pero no cuenta ni se muestra.
@@ -170,7 +192,8 @@ def budget_vs_actual(workspace, user, period_start):
         provisions = {
             p.category_id: p.accumulated_amount
             for p in CategoryProvision.objects.filter(
-                category__workspace=workspace, category__rollover_surplus=True
+                category__workspace=workspace, category__rollover_surplus=True,
+                category__is_savings=False,
             )
         }
 
@@ -193,15 +216,17 @@ def budget_vs_actual(workspace, user, period_start):
                 "spent": used,
                 "remaining": budgeted - used,
                 "provision": provisions.get(cid, Decimal("0")),
+                "is_savings": bool(cat and cat.is_savings),
             }
         )
     rows.sort(key=lambda r: (r["category_name"] or "").lower())
 
-    totals = {
-        "budgeted": sum((r["budgeted"] for r in rows), Decimal("0")),
-        "spent": sum((r["spent"] for r in rows), Decimal("0")),
-        "remaining": sum((r["remaining"] for r in rows), Decimal("0")),
-    }
+    def total(savings):
+        return {
+            key: sum((r[key] for r in rows if r["is_savings"] is savings), Decimal("0"))
+            for key in ("budgeted", "spent", "remaining")
+        }
+
     groups = _group_budget_rows(rows, cats)
     return {
         "period_start": period_start,
@@ -209,7 +234,8 @@ def budget_vs_actual(workspace, user, period_start):
         "base_currency": workspace.base_currency,
         "rows": rows,
         "groups": groups,
-        "totals": totals,
+        "totals": total(savings=False),
+        "savings": total(savings=True),
     }
 
 
@@ -229,11 +255,13 @@ def _group_budget_rows(rows, cats):
             gid, gname = cat.id, cat.name
         else:
             gid, gname = None, None
-        key = str(gid) if gid else "__none__"
+        # Un grupo que mezcla ahorro y gasto se parte en dos: no son sumables.
+        key = (str(gid) if gid else "__none__", row["is_savings"])
         if key not in buckets:
             buckets[key] = {
                 "group": str(gid) if gid else None,
                 "group_name": gname or "Sin grupo",
+                "is_savings": row["is_savings"],
                 "budgeted": Decimal("0"),
                 "spent": Decimal("0"),
                 "remaining": Decimal("0"),
@@ -266,7 +294,7 @@ def monthly_cashflow(workspace, user, months=6, until=None, rate_map=None):
     for year, month in periods:
         month_txns = txns.filter(date__year=year, date__month=month)
         income = _sum_converted(month_txns.filter(type=Transaction.TYPE_INCOME), rate_map)
-        expenses = _sum_converted(month_txns.filter(type=Transaction.TYPE_EXPENSE), rate_map)
+        expenses = _sum_converted(month_txns.filter(EXPENSE_Q), rate_map)
         series.append(
             {
                 "year": year,
@@ -274,6 +302,7 @@ def monthly_cashflow(workspace, user, months=6, until=None, rate_map=None):
                 "income": income,
                 "expenses": expenses,
                 "net": income - expenses,
+                "savings": savings_net(month_txns, rate_map),
             }
         )
     return series
@@ -528,7 +557,7 @@ def close_month(year, month, workspace=None):
                     month_txns.filter(type=Transaction.TYPE_INCOME), rate_map
                 ),
                 "total_expenses": _sum_converted(
-                    month_txns.filter(type=Transaction.TYPE_EXPENSE), rate_map
+                    month_txns.filter(EXPENSE_Q), rate_map
                 ),
             },
         )
@@ -600,7 +629,8 @@ def _rollover_budget_period(workspace, period_start):
     ).select_related("category")
 
     for budget in budgets:
-        if not budget.category.rollover_surplus:
+        # Una meta de ahorro sin cumplir no es "sobrante".
+        if not budget.category.rollover_surplus or budget.category.is_savings:
             continue
         spent = _sum_converted(
             Transaction.objects.filter(

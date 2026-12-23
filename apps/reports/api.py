@@ -79,6 +79,8 @@ class BudgetRowSerializer(serializers.Serializer):
     spent = _Money()
     remaining = _Money()
     provision = _Money()
+    # Meta de ahorro: `spent` es lo apartado y pasarse de `budgeted` es bueno.
+    is_savings = serializers.BooleanField()
 
 
 class BudgetTotalsSerializer(serializers.Serializer):
@@ -90,6 +92,7 @@ class BudgetTotalsSerializer(serializers.Serializer):
 class BudgetGroupSerializer(serializers.Serializer):
     group = serializers.UUIDField(allow_null=True)
     group_name = serializers.CharField()
+    is_savings = serializers.BooleanField()
     budgeted = _Money()
     spent = _Money()
     remaining = _Money()
@@ -102,7 +105,9 @@ class BudgetReportSerializer(serializers.Serializer):
     base_currency = serializers.CharField()
     rows = BudgetRowSerializer(many=True)
     groups = BudgetGroupSerializer(many=True)
+    # Sólo gasto; las metas de ahorro se suman aparte.
     totals = BudgetTotalsSerializer()
+    savings = BudgetTotalsSerializer()
 
 
 class ScheduledItemSerializer(serializers.Serializer):
@@ -131,6 +136,8 @@ class CashflowPointSerializer(serializers.Serializer):
     income = _Money()
     expenses = _Money()
     net = _Money()
+    # Lo apartado menos lo retirado: no está en `income` ni en `expenses`.
+    savings = _Money()
 
 
 class SpendRowSerializer(serializers.Serializer):
