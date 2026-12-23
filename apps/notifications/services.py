@@ -302,6 +302,8 @@ def notify_budget_thresholds():
 
         period_start = periods.period_start(today, workspace.budget_period, workspace.week_start_day)
         for row in budget_vs_actual(workspace, user, period_start)["rows"]:
+            if row["is_savings"]:
+                continue  # Cumplir la meta no es "presupuesto superado".
             budgeted = row["budgeted"] + row["provision"]
             if budgeted <= 0:
                 continue

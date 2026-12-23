@@ -77,6 +77,21 @@ def visible_transactions(workspace, user):
 
 
 # ---------------------------------------------------------------------------
+# Ahorro: ni ingreso ni gasto (misma regla que `Transaction.savings_flow`)
+# ---------------------------------------------------------------------------
+_TRANSFER = Q(type=Transaction.TYPE_TRANSFER)
+_FROM_SAVINGS = Q(wallet__purpose="savings")
+_TO_SAVINGS = Q(to_wallet__purpose="savings")
+
+# Gasto de verdad: lo registrado en una categoría de ahorro no lo es.
+EXPENSE_Q = Q(type=Transaction.TYPE_EXPENSE) & ~Q(category__is_savings=True)
+SAVINGS_IN_Q = Q(type=Transaction.TYPE_EXPENSE, category__is_savings=True) | (
+    _TRANSFER & ~_FROM_SAVINGS & (_TO_SAVINGS | Q(category__is_savings=True))
+)
+SAVINGS_OUT_Q = _TRANSFER & _FROM_SAVINGS & ~_TO_SAVINGS
+
+
+# ---------------------------------------------------------------------------
 # Categorías por defecto (grupo → categoría, estilo Buddy, en es)
 # ---------------------------------------------------------------------------
 # grupo: (nombre, icono, color, [ (categoría, icono, color), ... ])
@@ -138,6 +153,9 @@ DEFAULT_INCOME_CATEGORY_GROUPS = [
 ]
 
 
+SAVINGS_GROUP_NAME = "Ahorro"
+
+
 def seed_default_categories(workspace) -> int:
     """
     Crea el set de categorías por defecto (grupos → categorías) en
@@ -159,14 +177,20 @@ def seed_default_categories(workspace) -> int:
         for gname, gicon, gcolor, children in groups:
             group, made = Category.objects.get_or_create(
                 workspace=workspace, name=gname, type=cat_type, parent=None,
-                defaults={"icon": gicon, "color": gcolor, "sort_order": order},
+                defaults={
+                    "icon": gicon, "color": gcolor, "sort_order": order,
+                    "is_savings": gname == SAVINGS_GROUP_NAME,
+                },
             )
             order += 1
             created += int(made)
             for cname, cicon, ccolor in children:
                 _, made = Category.objects.get_or_create(
                     workspace=workspace, name=cname, type=cat_type,
-                    defaults={"icon": cicon, "color": ccolor, "parent": group, "sort_order": order},
+                    defaults={
+                        "icon": cicon, "color": ccolor, "parent": group, "sort_order": order,
+                        "is_savings": group.is_savings,
+                    },
                 )
                 order += 1
                 created += int(made)

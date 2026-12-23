@@ -10,6 +10,22 @@ de la del frontend (`moneyapp`, que tiene su propio changelog).
 Para "qué falta"/planeamiento ver `ROADMAP.md`. Este archivo es sólo lo que
 ya se envió.
 
+## [1.14.0] - 2026-12-22
+
+### Agregado
+- Categorías de ahorro (`Category.is_savings`). La migración marca las que ya se
+  llaman «Ahorro…» o «Fondo de emergencia…», las de un grupo así, y las que sólo
+  se usaron para mover dinero a carteras de ahorro.
+- `savings_flow` en cada transacción (`in`, `out` o `null`) y `savings` en
+  `totals/`, `breakdown/`, el flujo mensual, el resumen y el presupuesto.
+
+### Cambiado
+- El ahorro ya no cuenta como gasto: ni lo registrado en una categoría de ahorro
+  ni lo transferido a una cartera de ahorro. Afecta a resumen, reportes,
+  tendencias, rachas, avisos y resumen semanal.
+- Presupuesto: las metas de ahorro no entran en el total, no acumulan sobrante y
+  no disparan el aviso de «presupuesto superado».
+
 ## [1.13.0] - 2026-12-22
 
 ### Agregado

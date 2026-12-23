@@ -50,10 +50,11 @@ DECLINE_MESSAGE = (
 _FUNCTIONS = {
     "budget_vs_actual": (
         "Presupuesto vs. gasto real por categoría, del período de presupuesto "
-        "que contiene la fecha dada (o el de hoy)."
+        "que contiene la fecha dada (o el de hoy). Las filas con is_savings son metas "
+        "de ahorro: superarlas es bueno."
     ),
     "spending_by_category": "Total gastado por categoría en un mes calendario.",
-    "monthly_cashflow": "Ingresos, gastos y neto mes a mes de los últimos N meses.",
+    "monthly_cashflow": "Ingresos, gastos, neto y ahorro mes a mes de los últimos N meses.",
     "upcoming_scheduled": (
         "Gastos recurrentes, cuotas, pagos de tarjeta y vencimientos de deuda "
         "programados en un rango de fechas."
