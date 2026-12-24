@@ -6,6 +6,7 @@ from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal
 
 from dateutil.relativedelta import relativedelta
 from django.utils import timezone
+from rest_framework.exceptions import ValidationError
 
 from apps.accounts.models import Wallet
 from apps.accounts.services import installment_status, minimum_payment
@@ -17,10 +18,13 @@ from apps.transactions.services import (
     _display_name,
     _subscription_label,
     recurring_per_year,
+    reserved_by_category,
     visible_transactions,
 )
 from apps.workspaces.currency import convert, get_rate_map
 
+from .models import DebtPlan
+from .provisions import movable_surplus
 from .services import (
     _sum_converted,
     budget_vs_actual,
@@ -116,11 +120,10 @@ def period_review(workspace, user, period_start=None, today=None):
         for r in budget_vs_actual(workspace, user, next_start)["rows"]
     }
     # Lo que se aparta para un gasto anual no se ve en lo gastado: no proponer quitarlo.
-    reserved = defaultdict(Decimal)
-    for category_id, amount in RecurringExpense.objects.filter(
-        workspace=workspace, reserved_amount__gt=0
-    ).values_list("category_id", "reserved_amount"):
-        reserved[str(category_id)] += amount
+    reserved = defaultdict(
+        Decimal, {str(c): amount for c, amount in reserved_by_category(workspace).items()}
+    )
+    movable = movable_surplus(workspace, period_start, surplus) if period_end < today else []
 
     suggestions = []
     for category, rows in history.items():
@@ -162,6 +165,8 @@ def period_review(workspace, user, period_start=None, today=None):
         "over": over,
         "surplus": surplus,
         "surplus_total": sum((s["amount"] for s in surplus), ZERO),
+        "movable": movable,
+        "movable_total": sum((m["amount"] for m in movable), ZERO),
         "rollover_surplus": workspace.rollover_surplus,
         "suggestions": suggestions,
     }
@@ -319,6 +324,8 @@ def _debts(workspace, user):
     """Lo que se debe hoy, en la moneda base. Las cuotas a plazo que aún no vencen quedan
     fuera: ya tienen su calendario y no se adelantan pagando la tarjeta."""
     rate_map = get_rate_map(workspace)
+    # Lo extra del plan no es la cuota del préstamo.
+    extras = DebtPlan.objects.filter(workspace=workspace, recurring__isnull=False).values("recurring")
     debts = []
     for wallet in _visible_wallets(workspace, user):
         is_card = wallet.kind == Wallet.KIND_CREDIT
@@ -339,7 +346,7 @@ def _debts(workspace, user):
             scheduled = RecurringExpense.objects.filter(
                 workspace=workspace, is_active=True, to_wallet=wallet,
                 type=RecurringExpense.TYPE_TRANSFER,
-            )
+            ).exclude(id__in=extras)
             minimum = sum((r.amount * recurring_per_year(r.frequency) / 12 for r in scheduled), ZERO)
         estimated = not minimum
         if estimated:
@@ -366,6 +373,7 @@ def simulate_payoff(debts, order, budget):
     by_id = {d["wallet"]: d for d in debts}
     interest = ZERO
     paid_off = {}
+    totals = [sum(balances.values(), ZERO)]
     for month in range(1, MAX_MONTHS + 1):
         for wallet, balance in balances.items():
             if balance > 0:
@@ -383,6 +391,7 @@ def simulate_payoff(debts, order, budget):
             payment = min(balances[wallet], left)
             balances[wallet] -= payment
             left -= payment
+        totals.append(sum(balances.values(), ZERO))
         for wallet in order:
             if balances[wallet] <= 0 and wallet not in paid_off:
                 paid_off[wallet] = month
@@ -390,6 +399,7 @@ def simulate_payoff(debts, order, budget):
             return {
                 "months": month,
                 "interest": interest,
+                "totals": totals,
                 "order": [
                     {"wallet": w, "name": by_id[w]["name"], "month": m}
                     for w, m in sorted(paid_off.items(), key=lambda kv: (kv[1], order.index(kv[0])))
@@ -428,12 +438,144 @@ def debt_plan(workspace, user, extra=ZERO):
     if not debts:
         return result
     budget = result["minimums"] + extra
-    avalanche = sorted(debts, key=lambda d: (-(d["interest_rate"] or ZERO), d["balance"]))
-    snowball = sorted(debts, key=lambda d: (d["balance"], -(d["interest_rate"] or ZERO)))
     result["minimums_only"] = _minimums_only(debts)
-    result["avalanche"] = simulate_payoff(debts, [d["wallet"] for d in avalanche], budget)
-    result["snowball"] = simulate_payoff(debts, [d["wallet"] for d in snowball], budget)
+    for strategy in (DebtPlan.AVALANCHE, DebtPlan.SNOWBALL):
+        result[strategy] = simulate_payoff(debts, _payoff_order(debts, strategy), budget)
     return result
+
+
+def _payoff_order(debts, strategy):
+    def key(d):
+        rate = -(d["interest_rate"] or ZERO)
+        return (rate, d["balance"]) if strategy == DebtPlan.AVALANCHE else (d["balance"], rate)
+
+    return [d["wallet"] for d in sorted(debts, key=key)]
+
+
+# Menos que esto no es ir adelantado ni atrasado.
+PLAN_MIN_DIFFERENCE = Decimal("5")
+
+
+def active_debt_plan(workspace, user, today=None):
+    """Cómo va el plan que se está siguiendo, o `None`.
+
+    Se compara contra el último mes cumplido, no contra el día de hoy: el pago de este mes
+    puede no haber tocado todavía. Va adelantado si ya debe menos de lo que esperaba deber
+    al terminar el mes en curso."""
+    today = today or timezone.localdate()
+    plan = (
+        DebtPlan.objects.filter(workspace=workspace, user=user)
+        .select_related("recurring__to_wallet").first()
+    )
+    if plan is None:
+        return None
+    debts = [d for d in _debts(workspace, user) if str(d["wallet"]) in plan.wallets]
+    actual = sum((d["balance"] for d in debts), ZERO)
+    expected = [Decimal(v) for v in plan.expected]
+    delta = relativedelta(today, plan.started_on)
+    month = delta.years * 12 + delta.months
+    due = expected[min(month, len(expected) - 1)]
+    ahead_of = expected[min(month + 1, len(expected) - 1)]
+    if not debts:
+        status, difference = "done", ZERO
+    elif actual > due + PLAN_MIN_DIFFERENCE:
+        status, difference = "behind", actual - due
+    elif actual < ahead_of - PLAN_MIN_DIFFERENCE:
+        status, difference = "ahead", ahead_of - actual
+    else:
+        status, difference = "on_track", ZERO
+
+    recurring = plan.recurring
+    if recurring and (recurring.is_deleted or not recurring.is_active):
+        recurring = None
+    by_id = {d["wallet"]: d for d in debts}
+    order = _payoff_order(debts, plan.strategy)
+    # No saltar de una a otra a medio pagar porque cambió el orden.
+    paying = recurring.to_wallet_id if recurring else None
+    target = paying if paying in by_id else next(iter(order), None)
+    return {
+        "strategy": plan.strategy,
+        "extra": plan.extra,
+        "started_on": plan.started_on,
+        "ends_on": plan.started_on + relativedelta(months=len(expected) - 1),
+        "starting_total": expected[0],
+        "actual_total": actual,
+        "expected_total": due,
+        "difference": difference,
+        "status": status,
+        "recurring": recurring.id if recurring else None,
+        "target": {"wallet": target, "name": by_id[target]["name"]} if target else None,
+        # Terminó la deuda a la que iba lo extra: toca pasarlo a la siguiente.
+        "needs_retarget": bool(recurring and target and paying != target),
+    }
+
+
+def _create_extra_payment(request, plan, target, from_wallet, date):
+    from apps.transactions.api import RecurringExpenseSerializer
+
+    workspace = request.workspace
+    wallets = {w.id: w for w in _visible_wallets(workspace, request.user)}
+    source = wallets.get(from_wallet)
+    if source is None or source.kind == Wallet.KIND_CREDIT:
+        raise ValidationError({"from_wallet": "Elegí una cuenta tuya de donde pagar."})
+    if {source.currency, wallets[target].currency} != {workspace.base_currency}:
+        raise ValidationError(
+            {"from_wallet": f"Sólo se puede programar entre carteras en {workspace.base_currency}."}
+        )
+    serializer = RecurringExpenseSerializer(
+        data={
+            "type": RecurringExpense.TYPE_TRANSFER, "name": "Pago extra del plan de deudas",
+            "wallet": source.id, "to_wallet": target, "amount": plan.extra,
+            "frequency": RecurringExpense.FREQUENCY_MONTHLY, "next_due_date": date,
+        },
+        context={"request": request, "workspace": workspace},
+    )
+    serializer.is_valid(raise_exception=True)
+    return serializer.save()
+
+
+def follow_debt_plan(request, strategy, extra, from_wallet=None, first_payment=None):
+    """Empieza a seguir un plan (y deja el anterior, si había)."""
+    workspace, user = request.workspace, request.user
+    leave_debt_plan(workspace, user)
+    debts = _debts(workspace, user)
+    if not debts:
+        raise ValidationError({"detail": "No tenés deudas."})
+    order = _payoff_order(debts, strategy)
+    run = simulate_payoff(debts, order, sum((d["minimum"] for d in debts), ZERO) + extra)
+    if run["months"] is None:
+        raise ValidationError({"extra": "Con ese monto no se termina nunca. Probá con uno más alto."})
+    today = timezone.localdate()
+    plan = DebtPlan(
+        workspace=workspace, user=user, strategy=strategy, extra=extra, started_on=today,
+        wallets=[str(d["wallet"]) for d in debts], expected=[str(t) for t in run["totals"]],
+    )
+    if from_wallet:
+        plan.recurring = _create_extra_payment(
+            request, plan, order[0], from_wallet, first_payment or today
+        )
+    plan.save()
+    return plan
+
+
+def leave_debt_plan(workspace, user):
+    # Borrado de verdad: sólo hay uno por persona y no guarda historial.
+    for plan in DebtPlan.all_objects.filter(workspace=workspace, user=user).select_related("recurring"):
+        if plan.recurring and not plan.recurring.is_deleted:
+            plan.recurring.soft_delete()
+        plan.delete()
+
+
+def retarget_debt_plan(workspace, user):
+    status = active_debt_plan(workspace, user)
+    if not status or not status["needs_retarget"]:
+        return
+    recurring = RecurringExpense.objects.select_related("wallet").get(id=status["recurring"])
+    target = Wallet.objects.get(id=status["target"]["wallet"])
+    if target.currency != recurring.wallet.currency:
+        raise ValidationError({"detail": f"{target.name} está en otra moneda."})
+    recurring.to_wallet = target
+    recurring.save(update_fields=["to_wallet", "updated_at"])
 
 
 # ---------------------------------------------------------------------------
@@ -446,7 +588,7 @@ def emergency_fund(workspace, user, today=None):
     """Cuánto se gasta en un mes típico y cuánto hay ahorrado para vivir de eso.
 
     El promedio sale de los últimos `EMERGENCY_MONTHS` meses cerrados; el actual va a medias
-    y lo bajaría. Qué ahorros cuentan lo decide el cliente: un viaje no es una emergencia."""
+    y lo bajaría. `is_emergency_fund` marca qué ahorros cuentan: un viaje no lo es."""
     today = today or timezone.localdate()
     rate_map = get_rate_map(workspace)
     first = (
@@ -467,7 +609,10 @@ def emergency_fund(workspace, user, today=None):
             continue
         balance = convert(wallet.current_balance, wallet.currency, rate_map)
         if balance is not None:
-            wallets.append({"id": wallet.id, "name": wallet.name, "balance": balance})
+            wallets.append({
+                "id": wallet.id, "name": wallet.name, "balance": balance,
+                "is_emergency_fund": wallet.is_emergency_fund,
+            })
     wallets.sort(key=lambda w: -w["balance"])
     return {
         "base_currency": workspace.base_currency,

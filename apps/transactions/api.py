@@ -1496,9 +1496,11 @@ class TransactionViewSet(WorkspaceScopedViewSet):
 # CategoryBudget
 # ---------------------------------------------------------------------------
 class CategoryBudgetSerializer(serializers.ModelSerializer):
+    reserved = serializers.SerializerMethodField()
+
     class Meta:
         model = CategoryBudget
-        fields = ("id", "category", "amount", "period_start", "created_at", "updated_at")
+        fields = ("id", "category", "amount", "reserved", "period_start", "created_at", "updated_at")
         read_only_fields = ("id", "created_at", "updated_at")
 
     def validate_category(self, category):
@@ -1531,7 +1533,23 @@ class CategoryBudgetSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError(
                 "Ya existe un presupuesto para esa categoría en ese período."
             )
+        if "amount" in attrs:
+            services.check_reserved(category, period_start, attrs["amount"])
         return attrs
+
+    def get_reserved(self, obj) -> str:
+        """La parte de `amount` que se aparta para un pago que no llega todos los períodos."""
+        workspace = obj.workspace
+        if "_reserved" not in self.context:
+            self.context["_reserved"] = (
+                periods.period_start(
+                    timezone.localdate(), workspace.budget_period, workspace.week_start_day
+                ),
+                services.reserved_by_category(workspace),
+            )
+        current, reserved = self.context["_reserved"]
+        amount = reserved.get(obj.category_id, 0) if obj.period_start >= current else 0
+        return f"{min(amount, obj.amount):.2f}"
 
     def create(self, validated_data):
         validated_data["workspace"] = self.context["workspace"]
@@ -1579,6 +1597,10 @@ class CategoryBudgetViewSet(WorkspaceScopedViewSet):
     queryset = CategoryBudget.objects.select_related("workspace", "category").all()
     filterset_fields = {"period_start": ["exact"], "category": ["exact"]}
 
+    def perform_destroy(self, instance):
+        services.check_reserved(instance.category, instance.period_start, Decimal("0"))
+        super().perform_destroy(instance)
+
     @action(detail=False, methods=["post"], url_path="set-forward")
     def set_forward(self, request):
         """
@@ -1603,6 +1625,7 @@ class CategoryBudgetViewSet(WorkspaceScopedViewSet):
         start = periods.period_start(
             serializer.validated_data["period_start"], budget_period, request.workspace.week_start_day
         )
+        services.check_reserved(category, start, amount)
 
         current = CategoryBudget.objects.filter(category=category, period_start=start).first()
         # Sin lo que se movió con `cover`: eso es de este período y no hace que los

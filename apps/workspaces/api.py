@@ -165,6 +165,27 @@ class WorkspaceViewSet(AtomicOnlyForWritesMixin, viewsets.ModelViewSet):
         )
         return Response({"reset": reset})
 
+    @action(detail=True, methods=["get", "post"], url_path="recalculate-provisions")
+    def recalculate_provisions(self, request, pk=None):
+        """Lo acumulado de cada categoría, vuelto a calcular desde el historial. GET sólo
+        muestra qué cambiaría; POST lo guarda. Solo owner."""
+        from apps.reports.provisions import recalculate
+
+        workspace = self.get_object()
+        self._require_owner(workspace, request.user)
+        changes = recalculate(workspace, apply=request.method == "POST")
+        return Response({
+            "changes": [
+                {
+                    "category": str(c["category"]),
+                    "category_name": c["category_name"],
+                    "current": f"{c['current']:.2f}",
+                    "recalculated": f"{c['recalculated']:.2f}",
+                }
+                for c in changes
+            ]
+        })
+
     @action(detail=True, methods=["post"])
     def reset(self, request, pk=None):
         """Borra los datos del workspace. Solo owner. Irreversible.

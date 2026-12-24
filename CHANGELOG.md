@@ -10,6 +10,26 @@ de la del frontend (`moneyapp`, que tiene su propio changelog).
 Para "qué falta"/planeamiento ver `ROADMAP.md`. Este archivo es sólo lo que
 ya se envió.
 
+## [1.23.0] - 2026-12-24
+
+### Agregado
+- `reports/daily-balance/`: saldo proyectado de los próximos 30 días en las cuentas de gasto.
+- `reports/split-income/`: propuesta para repartir un ingreso (GET) y las transferencias que la
+  aplican (POST).
+- `reports/debt-plan/active/`: seguir un plan de deudas, con pago extra programado opcional.
+- `POST reports/period-review/`: pasa a ahorro el sobrante de un período y lo descuenta de lo
+  acumulado.
+- `workspaces/{id}/recalculate-provisions/`: recalcula lo acumulado desde el historial (GET muestra
+  los cambios, POST los aplica; sólo el dueño).
+- Carteras: `is_emergency_fund`. Presupuestos: `reserved`.
+
+### Cambiado
+- El presupuesto de una categoría no puede quedar por debajo de lo que se aparta para sus pagos.
+
+### Corregido
+- Un período ya cerrado contaba dos veces su propio sobrante.
+- Dos pedidos simultáneos podían cerrar el mismo período dos veces.
+
 ## [1.22.0] - 2026-12-24
 
 ### Agregado
