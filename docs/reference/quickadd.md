@@ -67,3 +67,11 @@ idea es que el body sólo necesite el monto y el comercio; todo lo demás
 - **`source=Transaction.SOURCE_QUICK_ADD`**: la transacción creada queda
   marcada con ese origen, distinguible de una carga manual o de
   `email_import` en reportes/auditoría.
+
+## Corregir la categoría desde el aviso
+
+`POST /api/v1/quick-add/<id>/category/` (`{"category": "<uuid>"}`, mismo token) cambia la
+categoría de un gasto que entró por el alta rápida, o registra el que quedó pendiente por no
+poder adivinarla. `<id>` es el `transaction_id` o el `import_id` de la respuesta, y las
+categorías que se ofrecen vienen en su `options`. El token sólo alcanza a lo que entró por el
+alta rápida en su propia cartera.

@@ -5,6 +5,8 @@ from django.db import transaction as db_transaction
 from django.db.models import Q
 from django.utils import timezone
 from django_filters import rest_framework as filters
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework import serializers
 from rest_framework.decorators import action
 from rest_framework.response import Response
@@ -338,6 +340,26 @@ class PaymentGuidanceSerializer(serializers.Serializer):
     payoff_today = serializers.DecimalField(**_M)
 
 
+class ReconcileCandidateSerializer(serializers.Serializer):
+    # "pending_import" (por revisar), "extra" (de más), "reversed" (al revés) u
+    # "other_wallet" (anotado en otra cartera).
+    reason = serializers.CharField()
+    id = serializers.UUIDField()  # del movimiento, o de la importación en "pending_import"
+    description = serializers.CharField()
+    date = serializers.DateField(allow_null=True)
+    amount = serializers.DecimalField(**_M)
+    type = serializers.CharField()
+    wallet_name = serializers.CharField()
+    exact = serializers.BooleanField()  # explica la diferencia entera
+
+
+class ReconcileSerializer(serializers.Serializer):
+    recorded = serializers.DecimalField(**_M)
+    difference = serializers.DecimalField(**_M)
+    installments_not_due = serializers.DecimalField(**_M)
+    candidates = ReconcileCandidateSerializer(many=True)
+
+
 class _PreviousPeriodSerializer(serializers.Serializer):
     date_after = serializers.DateField()
     date_before = serializers.DateField()
@@ -598,6 +620,30 @@ class WalletViewSet(WorkspaceScopedViewSet):
                 "guidance": PaymentGuidanceSerializer(guidance).data,
             }
         )
+
+    @extend_schema(
+        parameters=[OpenApiParameter("balance", OpenApiTypes.DECIMAL, required=True)],
+        responses=ReconcileSerializer,
+    )
+    @action(detail=True, methods=["get"])
+    def reconcile(self, request, pk=None):
+        """Diferencia entre lo registrado y `?balance=` (el saldo del banco, negativo si
+        se debe), con los movimientos que la pueden explicar -- ver `reconcile.py`."""
+        from .reconcile import is_group, reconcile
+
+        wallet = self._owned_wallet(pk)
+        if wallet is None:
+            return Response({"detail": "No encontrada."}, status=404)
+        if is_group(wallet):
+            raise serializers.ValidationError(
+                {"detail": "Esta cartera agrupa a otras: cuadrá cada una por separado."}
+            )
+        field = serializers.DecimalField(**_M)
+        try:
+            balance = field.run_validation(request.query_params.get("balance"))
+        except serializers.ValidationError as exc:
+            raise serializers.ValidationError({"balance": exc.detail})
+        return Response(ReconcileSerializer(reconcile(wallet, request.user, balance)).data)
 
     @action(detail=True, methods=["get"], url_path="period-summary")
     def period_summary(self, request, pk=None):

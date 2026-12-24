@@ -22,7 +22,7 @@ orden):
     Aprobada
 
 No trae moneda explícita (el pie dice "válido únicamente para... El
-Salvador") -- se asume USD, el default de `ParsedEmail`.
+Salvador") -- se asume la de la cartera.
 
 OJO: esto está ajustado al texto que se copió a mano del correo. Si el
 correo real (el que llega por el webhook) trae otros saltos de línea o
@@ -38,7 +38,7 @@ from decimal import Decimal, InvalidOperation
 from .base import ParsedEmail, ParseError
 from .registry import register
 
-_LAST4 = re.compile(r"tarjeta\s+\w+\s+terminada en\s+(?P<last4>\d{4})", re.IGNORECASE)
+_LAST4 = re.compile(r"tarjeta\s+[^\n]{1,40}?\s+terminada en\s+(?P<last4>\d{4})", re.IGNORECASE)
 _MERCHANT_AMOUNT = re.compile(
     r"Comercio\s*\n\s*Monto\s*\n\s*(?P<merchant>[^\n]+?)\s*\n\s*(?P<amount>[\d,]+\.\d{2})",
     re.IGNORECASE,
@@ -47,6 +47,7 @@ _DATE = re.compile(
     r"Fecha y hora\s*\n\s*(?P<date>\d{4}/\d{2}/\d{2})-(?P<time>\d{2}:\d{2}:\d{2})",
     re.IGNORECASE,
 )
+_DECLINED = re.compile(r"^\s*(?:Rechazada|Denegada|Declinada)\b", re.IGNORECASE | re.MULTILINE)
 
 
 @register("banco-de-america-central")  # slugify("Banco de América Central")
@@ -57,6 +58,8 @@ def parse(subject: str, text: str, sender: str) -> ParsedEmail:
     date_m = _DATE.search(text)
     if not (merch_m and date_m):
         raise ParseError("el cuerpo no coincide con el formato de alerta de BAC Credomatic")
+    if _DECLINED.search(text):
+        raise ParseError("la compra no fue aprobada")
 
     try:
         amount = Decimal(merch_m["amount"].replace(",", ""))

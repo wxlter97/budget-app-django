@@ -16,7 +16,8 @@ class ParsedEmail:
     date: date
     merchant: str = ""
     card_last4: str | None = None
-    currency: str = "USD"
+    # Vacía = el correo no la dice: se asume la de la cartera.
+    currency: str = ""
 
 
 def plain_text(text: str) -> str:

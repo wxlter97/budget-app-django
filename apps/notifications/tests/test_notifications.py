@@ -12,8 +12,11 @@ from rest_framework import status
 from rest_framework.test import APITestCase
 
 from apps.accounts.models import Wallet
+from apps.common.models import ModuleFlag
+from apps.email_import.models import BankEmailSchema, EmailImportLog
 from apps.notifications import services
 from apps.notifications.models import Notification, NotificationLog, NotificationPreference, PushDevice
+from apps.quickadd.models import PersonalAccessToken
 from apps.transactions.models import Category, CategoryBudget, RecurringExpense, Transaction
 from apps.workspaces.models import Invitation, Membership, Workspace
 
@@ -959,3 +962,78 @@ class InvitationNotificationSignalTests(APITestCase):
 
         n = Notification.objects.get(user=user, kind=Notification.KIND_INVITATION)
         self.assertEqual(n.status, Notification.STATUS_RESOLVED)
+
+
+class ImportsStoppedTests(TestCase):
+    """Dejaron de entrar pagos en una cartera que se registraba sola."""
+
+    def setUp(self):
+        self.user = User.objects.create_user("ana", "ana@example.com", "pw")
+        self.ws = Workspace.objects.create(name="Casa")
+        Membership.objects.create(workspace=self.ws, user=self.user, role=Membership.ROLE_OWNER)
+        self.wallet = Wallet.objects.create(workspace=self.ws, name="BAC")
+        self.category = Category.objects.create(workspace=self.ws, name="C", type="expense")
+        self.token, _ = PersonalAccessToken.issue(
+            user=self.user, workspace=self.ws, wallet=self.wallet, name="iPhone"
+        )
+
+    def _payments(self, *days_ago):
+        for days in days_ago:
+            txn = Transaction.objects.create(
+                wallet=self.wallet, category=self.category, amount=Decimal("1"),
+                date=timezone.localdate(), source=Transaction.SOURCE_QUICK_ADD,
+            )
+            Transaction.objects.filter(pk=txn.pk).update(
+                created_at=timezone.now() - timedelta(days=days)
+            )
+
+    def _run(self):
+        services.notify_imports_stopped()
+        return list(Notification.objects.filter(kind=Notification.KIND_IMPORTS_STOPPED))
+
+    def test_warns_once_per_silence(self):
+        self._payments(12, 14, 16, 18, 20)
+        self._run()
+        [notice] = self._run()
+        self.assertIn("BAC", notice.title)
+        self.assertIn("12 días", notice.body)
+        self.assertEqual(notice.data["wallet"], str(self.wallet.id))
+
+    def test_a_card_that_is_rarely_used_is_not_silent(self):
+        self._payments(12, 24, 36, 48, 60)
+        self.assertEqual(self._run(), [])
+
+    def test_needs_history_and_a_real_silence(self):
+        self._payments(30, 31, 32)
+        self.assertEqual(self._run(), [])
+        self._payments(3, 4, 5)
+        self.assertEqual(self._run(), [])
+
+    def test_a_recent_request_proves_the_shortcut_works(self):
+        self._payments(12, 14, 16, 18, 20)
+        PersonalAccessToken.objects.update(last_used_at=timezone.now())
+        self.assertEqual(self._run(), [])
+
+    def test_silent_when_turned_off(self):
+        self._payments(12, 14, 16, 18, 20)
+        NotificationPreference.objects.create(user=self.user, warn_imports_stopped=False)
+        self.assertEqual(self._run(), [])
+        NotificationPreference.objects.update(warn_imports_stopped=True)
+        self.token.delete()  # desactivó la cartera a propósito
+        self.assertEqual(self._run(), [])
+
+    def test_bank_emails_unless_the_module_is_off(self):
+        self.token.delete()
+        schema = BankEmailSchema.objects.create(bank_name="BAC", sender_pattern="bac")
+        for days in (12, 14, 16, 18, 20):
+            log = EmailImportLog.objects.create(
+                workspace=self.ws, wallet=self.wallet, bank_schema=schema,
+                status=EmailImportLog.STATUS_PENDING,
+            )
+            EmailImportLog.objects.filter(pk=log.pk).update(
+                created_at=timezone.now() - timedelta(days=days)
+            )
+        ModuleFlag.objects.update_or_create(key="email_import", defaults={"is_enabled": False})
+        self.assertEqual(self._run(), [])
+        ModuleFlag.objects.update(is_enabled=True)
+        self.assertEqual(self._run()[0].data["channel"], "email")

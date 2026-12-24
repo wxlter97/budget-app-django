@@ -493,6 +493,9 @@ class TransactionSerializer(serializers.ModelSerializer):
         queryset=RecurringExpense.objects.filter(is_active=True),
         write_only=True, required=False, allow_null=True,
     )
+    # Lo genera el cliente y queda como id: reenviar un alta que no se supo si llegó
+    # (p. ej. guardada sin internet) devuelve la que ya existe. Ver `create` del viewset.
+    client_id = serializers.UUIDField(write_only=True, required=False)
     loyalty_earnings = serializers.SerializerMethodField()
     paid_by_name = serializers.CharField(source="paid_by.name", read_only=True, default=None)
     shares = TransactionShareSerializer(many=True, read_only=True)
@@ -522,6 +525,8 @@ class TransactionSerializer(serializers.ModelSerializer):
             "is_autopay",
             "merchant",
             "source",
+            "category_guessed",
+            "client_id",
             "is_recurring",
             "is_refundable",
             "is_refunded",
@@ -545,7 +550,7 @@ class TransactionSerializer(serializers.ModelSerializer):
         # split_group/paid_by/shares no se mandan nunca a mano: sólo los
         # asigna la acción `split`/`split-people` (ver más abajo).
         read_only_fields = (
-            "id", "currency", "split_group", "paid_by", "paid_by_name", "shares",
+            "id", "currency", "category_guessed", "split_group", "paid_by", "paid_by_name", "shares",
             "created_by", "created_at", "updated_at",
             # `is_refunded` sólo lo pone `services.register_refund` -- ver el
             # hallazgo en `Transaction.is_refunded` (models.py). Antes era
@@ -735,6 +740,9 @@ class TransactionSerializer(serializers.ModelSerializer):
         discount_program = validated_data.pop("discount_program", None)
         pre_discount_amount = validated_data.pop("pre_discount_amount", None)
         recurring_expense = validated_data.pop("recurring_expense", None)
+        client_id = validated_data.pop("client_id", None)
+        if client_id:
+            validated_data["id"] = client_id
         instance = super().create(validated_data)
         if tag_names is not None:
             instance.tags.set(self._resolve_tags(tag_names))
@@ -750,6 +758,9 @@ class TransactionSerializer(serializers.ModelSerializer):
         # Editar una transacción ya creada no debe volver a avanzar la regla
         # recurrente -- sólo aplica al alta (ver `create`).
         validated_data.pop("recurring_expense", None)
+        validated_data.pop("client_id", None)
+        if "category" in validated_data:
+            validated_data["category_guessed"] = False
         instance = super().update(instance, validated_data)
         if tag_names is not None:
             instance.tags.set(self._resolve_tags(tag_names))
@@ -919,6 +930,7 @@ class TransactionFilter(filters.FilterSet):
             "source": ["exact"],
             "is_recurring": ["exact"],
             "is_autopay": ["exact"],
+            "category_guessed": ["exact"],
             "counts_toward_budget": ["exact"],
             "split_group": ["exact"],
             "is_refundable": ["exact"],
@@ -950,6 +962,13 @@ def _money_sums(row) -> dict:
     }
 
 
+def _uuid_or_none(value):
+    try:
+        return uuid.UUID(str(value))
+    except ValueError:
+        return None
+
+
 class TransactionViewSet(WorkspaceScopedViewSet):
     """Transacciones del workspace activo (scoping vía wallet__workspace)."""
 
@@ -969,6 +988,20 @@ class TransactionViewSet(WorkspaceScopedViewSet):
         return super().get_queryset().filter(
             Q(wallet__visibility=Wallet.VISIBILITY_SHARED) | Q(wallet__owner=user)
         ).order_by("-date", "-created_at", "-id")
+
+    def create(self, request, *args, **kwargs):
+        client_id = _uuid_or_none(request.data.get("client_id"))
+        existing = client_id and Transaction.all_objects.filter(id=client_id).first()
+        if existing:
+            if existing.is_deleted:
+                # Se registró y después se borró: que el cliente la saque de su cola.
+                return Response({"id": str(existing.id), "is_deleted": True})
+            # `get_queryset` limita a lo que esta persona puede ver.
+            visible = self.get_queryset().filter(id=client_id).first()
+            if visible is None:
+                raise ValidationError({"client_id": "Ya está en uso."})
+            return Response(self.get_serializer(visible).data)
+        return super().create(request, *args, **kwargs)
 
     @action(detail=False, methods=["get"])
     def totals(self, request):

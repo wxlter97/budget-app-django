@@ -202,6 +202,9 @@ class Transaction(BaseModel):
         blank=True,
         related_name="transactions",
     )
+    # La categoría se adivinó sin estar seguros (alta rápida): la app la marca para
+    # revisar. Se apaga al guardar la transacción con una categoría elegida.
+    category_guessed = models.BooleanField(default=False)
     is_recurring = models.BooleanField(default=False)
     # Gasto que se espera recuperar (p. ej. un adelanto que reembolsa el
     # trabajo, un trámite que reembolsa el seguro). Es la única de las dos
