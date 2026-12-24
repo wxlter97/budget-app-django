@@ -87,6 +87,10 @@ class NotificationPreference(BaseModel):
     # Dejaron de entrar los pagos de una cartera que se registraba sola (ver
     # `services.notify_imports_stopped`).
     warn_imports_stopped = models.BooleanField(default=True)
+    # Push de los correos del banco: por revisar, registrado solo o que no se pudo leer
+    # (ver `services.push_later`). El aviso dentro de la app se crea siempre: apagar esto
+    # sólo quita el push.
+    push_imports = models.BooleanField(default=True)
 
     def __str__(self):
         return f"Preferencias de {self.user}"
@@ -114,6 +118,7 @@ class NotificationLog(BaseModel):
     KIND_STATEMENT_CUTOFF = "statement_cutoff"
     KIND_WEEKLY_SUMMARY = "weekly_summary"
     KIND_IMPORTS_STOPPED = "imports_stopped"
+    KIND_IMPORT_FAILED = "import_failed"
     KIND_CHOICES = [
         (KIND_RECURRING_DUE, "Recurrente por vencer"),
         (KIND_INSTALLMENT_DUE, "Cuota por vencer"),
@@ -127,6 +132,7 @@ class NotificationLog(BaseModel):
         (KIND_STATEMENT_CUTOFF, "Corte de tarjeta cerca"),
         (KIND_WEEKLY_SUMMARY, "Resumen semanal"),
         (KIND_IMPORTS_STOPPED, "Dejaron de entrar pagos"),
+        (KIND_IMPORT_FAILED, "Correo del banco sin leer"),
     ]
 
     user = models.ForeignKey(
@@ -177,6 +183,8 @@ class Notification(BaseModel):
 
     KIND_INVITATION = "invitation"
     KIND_EMAIL_IMPORT_PENDING = "email_import_pending"
+    # Se registró sola por una regla (ver `email_import.services.auto_register`).
+    KIND_IMPORT_REGISTERED = "import_registered"
     # Suscripción (ver apps.billing.services.send_renewal_reminders): un plan mensual o
     # anual por vencer pronto, o uno que venció sin renovarse (Wompi no avisa cobros
     # recurrentes fallidos -- esto es la única forma de enterarse).
@@ -197,9 +205,11 @@ class Notification(BaseModel):
     KIND_STATEMENT_CUTOFF = NotificationLog.KIND_STATEMENT_CUTOFF
     KIND_WEEKLY_SUMMARY = NotificationLog.KIND_WEEKLY_SUMMARY
     KIND_IMPORTS_STOPPED = NotificationLog.KIND_IMPORTS_STOPPED
+    KIND_IMPORT_FAILED = NotificationLog.KIND_IMPORT_FAILED
     KIND_CHOICES = [
         (KIND_INVITATION, "Invitación a un presupuesto"),
         (KIND_EMAIL_IMPORT_PENDING, "Correo bancario por revisar"),
+        (KIND_IMPORT_REGISTERED, "Movimiento registrado solo"),
         (KIND_SUBSCRIPTION_RENEWAL_DUE, "Suscripción por vencer"),
         (KIND_SUBSCRIPTION_EXPIRED, "Suscripción vencida"),
         *NotificationLog.KIND_CHOICES,

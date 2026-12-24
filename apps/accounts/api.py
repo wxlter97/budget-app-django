@@ -25,6 +25,7 @@ from .services import (
     savings_interest_projection,
     statement_cycles,
     unbilled_activity,
+    wallet_card_spending,
     wallet_period_summary,
 )
 
@@ -367,6 +368,24 @@ class _PreviousPeriodSerializer(serializers.Serializer):
     outflows = serializers.DecimalField(**_M)
 
 
+class CardSpentSerializer(serializers.Serializer):
+    last4 = serializers.CharField()
+    label = serializers.CharField(allow_blank=True)
+    total = serializers.DecimalField(**_M)
+    count = serializers.IntegerField()
+
+
+class UnknownCardSpentSerializer(serializers.Serializer):
+    total = serializers.DecimalField(**_M)
+    count = serializers.IntegerField()
+
+
+class WalletCardSpendingSerializer(serializers.Serializer):
+    cards = CardSpentSerializer(many=True)
+    # Lo que salió sin que un correo diga con qué plástico.
+    unknown = UnknownCardSpentSerializer()
+
+
 class WalletPeriodSummarySerializer(serializers.Serializer):
     date_after = serializers.DateField()
     date_before = serializers.DateField()
@@ -650,17 +669,31 @@ class WalletViewSet(WorkspaceScopedViewSet):
         """Saldo inicial / entradas / salidas / saldo final de esta cartera
         entre `?date_after=` y `?date_before=` (inclusive), más el período
         anterior para comparar -- ver `services.wallet_period_summary`."""
+        return self._for_period(
+            pk, lambda *args: WalletPeriodSummarySerializer(wallet_period_summary(*args)).data
+        )
+
+    @extend_schema(responses=WalletCardSpendingSerializer)
+    @action(detail=True, methods=["get"], url_path="card-spending")
+    def card_spending(self, request, pk=None):
+        """Cuánto se gastó con cada plástico de esta cartera entre `?date_after=` y
+        `?date_before=` (inclusive) -- ver `services.wallet_card_spending`."""
+        return self._for_period(
+            pk, lambda *args: WalletCardSpendingSerializer(wallet_card_spending(*args)).data
+        )
+
+    def _for_period(self, pk, build):
         wallet = self._owned_wallet(pk)
         if wallet is None:
             return Response({"detail": "No encontrada."}, status=404)
         try:
-            start = date_cls.fromisoformat(request.query_params["date_after"])
-            end = date_cls.fromisoformat(request.query_params["date_before"])
+            start = date_cls.fromisoformat(self.request.query_params["date_after"])
+            end = date_cls.fromisoformat(self.request.query_params["date_before"])
         except (KeyError, ValueError):
             return Response({"detail": "date_after y date_before son obligatorias (AAAA-MM-DD)."}, status=400)
         if end < start or (end - start).days > 3660:
             return Response({"detail": "Rango de fechas inválido."}, status=400)
-        return Response(WalletPeriodSummarySerializer(wallet_period_summary(wallet, start, end)).data)
+        return Response(build(wallet, start, end))
 
     @action(detail=True, methods=["get"], url_path="interest-projection")
     def interest_projection(self, request, pk=None):

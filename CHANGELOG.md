@@ -10,6 +10,31 @@ de la del frontend (`moneyapp`, que tiene su propio changelog).
 Para "qué falta"/planeamiento ver `ROADMAP.md`. Este archivo es sólo lo que
 ya se envió.
 
+## [1.19.0] - 2026-12-24
+
+### Agregado
+- Push al llegar un correo bancario por revisar, con el comercio y el monto. Hasta ahora sólo
+  quedaba en el centro de notificaciones. Se apaga con `push_imports` en las preferencias.
+- `email-import-logs/{id}/confirm/` acepta lo mismo que `POST /transactions/`: transferencias,
+  etiquetas, reembolsable, descuento, etc.
+- Las reglas por comercio pueden transferir a una cartera (`to_wallet`), con categoría opcional.
+  Aplican a los correos y a los pagos del Atajo. En las importaciones se ven en
+  `suggested_transfer`; `confirm-many/` recibe `to_wallet` en cada ítem.
+- Las reglas pueden pedir un monto exacto (`amount`) y una cartera de origen (`wallet`). Gana la
+  más específica: monto, después cartera, después el nombre más largo. Al confirmar se piden con
+  `rule_same_amount` y `rule_same_wallet`.
+- También un plástico de esa cartera (`card_last4`, p. ej. una adicional; va antes que la cartera).
+  Con él, `merchant` puede ir vacío y la regla vale para cualquier comercio. Al confirmar,
+  `rule_same_card`. Las importaciones guardan con cuál se pagó (`extracted_last4`).
+- Reglas que registran solas (`auto_confirm`; al confirmar, `rule_auto_confirm`): el correo crea el
+  movimiento y avisa (`import_registered`). Con cualquier duda queda por revisar. Se deshace con
+  `email-import-logs/{id}/undo/`.
+- Aviso cuando un correo del banco no se pudo leer (`import_failed`), uno por banco y día.
+- `wallets/{id}/card-spending/`: cuánto se gastó con cada plástico de una cartera.
+
+### Corregido
+- Un doble toque al confirmar una importación ya no puede crear la transacción dos veces.
+
 ## [1.18.1] - 2026-12-24
 
 ### Agregado

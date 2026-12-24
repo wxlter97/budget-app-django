@@ -25,9 +25,9 @@ class CategoryAdmin(BaseModelAdmin):
 
 @admin.register(MerchantRule)
 class MerchantRuleAdmin(BaseModelAdmin):
-    list_display = ("merchant", "category", "workspace")
+    list_display = ("merchant", "category", "to_wallet", "wallet", "card_last4", "amount", "workspace")
     search_fields = ("merchant", "workspace__name")
-    raw_id_fields = ("workspace", "category")
+    raw_id_fields = ("workspace", "category", "to_wallet", "wallet")
 
 
 @admin.register(Tag)

@@ -98,19 +98,72 @@ class MerchantRule(BaseModel):
     """"Uber siempre va a Transporte": la categoría de un comercio, elegida a mano.
     Gana al historial al sugerir categoría (ver `services.suggest_category`).
 
+    Con `to_wallet`, el pago es una transferencia a esa cartera ("Anda siempre pasa a
+    Apartamento") y la categoría es opcional, como en cualquier transferencia.
+
+    `wallet` y `amount` la limitan a los pagos con esa cartera y de ese monto exacto.
+    `card_last4` pide además uno de los plásticos de `wallet` (p. ej. la adicional de otra
+    persona); sólo entonces `merchant` puede ir vacío, que es cualquier comercio.
+
     `key` es `merchant` normalizado (`services.merchant_key`) y es lo que se compara."""
 
     workspace = models.ForeignKey(Workspace, on_delete=models.CASCADE, related_name="merchant_rules")
-    merchant = models.CharField(max_length=100)
+    merchant = models.CharField(max_length=100, blank=True)
     key = models.CharField(max_length=100, editable=False)
-    category = models.ForeignKey(Category, on_delete=models.CASCADE, related_name="merchant_rules")
+    category = models.ForeignKey(
+        Category, on_delete=models.CASCADE, null=True, blank=True, related_name="merchant_rules"
+    )
+    to_wallet = models.ForeignKey(
+        Wallet, on_delete=models.CASCADE, null=True, blank=True, related_name="merchant_rules"
+    )
+    wallet = models.ForeignKey(
+        Wallet, on_delete=models.CASCADE, null=True, blank=True, related_name="+"
+    )
+    card_last4 = models.CharField(max_length=4, blank=True, default="")
+    amount = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True)
+    # Quien pidió que los correos con esta regla se registren sin confirmar (ver
+    # `email_import.services.auto_register`): se registran a su nombre. Vacío = se confirman.
+    auto_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="+",
+    )
 
     class Meta:
         ordering = ["merchant"]
         constraints = [
+            # Una sola regla por comercio y condiciones. Van separadas porque para la base
+            # dos nulos son distintos: cada una cubre una combinación de vacíos.
             models.UniqueConstraint(
-                fields=["workspace", "key"], condition=models.Q(is_deleted=False),
+                fields=["workspace", "key"],
+                condition=models.Q(is_deleted=False, wallet__isnull=True, amount__isnull=True),
                 name="unique_merchant_rule_per_workspace",
+            ),
+            models.UniqueConstraint(
+                fields=["workspace", "key", "wallet", "card_last4"],
+                condition=models.Q(is_deleted=False, amount__isnull=True),
+                name="unique_merchant_rule_per_wallet",
+            ),
+            models.UniqueConstraint(
+                fields=["workspace", "key", "amount"],
+                condition=models.Q(is_deleted=False, wallet__isnull=True),
+                name="unique_merchant_rule_per_amount",
+            ),
+            models.UniqueConstraint(
+                fields=["workspace", "key", "wallet", "card_last4", "amount"],
+                condition=models.Q(is_deleted=False),
+                name="unique_merchant_rule_per_wallet_amount",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(category__isnull=False) | models.Q(to_wallet__isnull=False),
+                name="merchant_rule_has_destination",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(card_last4="") | models.Q(wallet__isnull=False),
+                name="merchant_rule_card_needs_wallet",
+            ),
+            models.CheckConstraint(
+                condition=~models.Q(key="") | ~models.Q(card_last4=""),
+                name="merchant_rule_any_merchant_needs_card",
             ),
         ]
 
@@ -120,8 +173,12 @@ class MerchantRule(BaseModel):
         self.key = merchant_key(self.merchant)
         super().save(*args, **kwargs)
 
+    @property
+    def auto_confirm(self):
+        return self.auto_by_id is not None
+
     def __str__(self):
-        return f"{self.merchant} → {self.category}"
+        return f"{self.merchant or 'Cualquiera'} → {self.to_wallet or self.category}"
 
 
 class Transaction(BaseModel):

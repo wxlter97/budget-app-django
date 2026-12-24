@@ -88,7 +88,12 @@ class Command(BaseCommand):
         return wallet
 
     def handle(self, *args, **options):
-        from apps.transactions.models import InstallmentPurchase, RecurringExpense, Transaction
+        from apps.transactions.models import (
+            InstallmentPurchase,
+            MerchantRule,
+            RecurringExpense,
+            Transaction,
+        )
 
         workspace = self._resolve_workspace(options.get("workspace"))
         origen = self._resolve_wallet(options["origen"], workspace, "origen")
@@ -167,6 +172,17 @@ class Command(BaseCommand):
                 Transaction.objects.filter(to_wallet=origen).update(to_wallet=destino)
                 RecurringExpense.objects.filter(wallet=origen).update(wallet=destino)
                 RecurringExpense.objects.filter(to_wallet=origen).update(to_wallet=destino)
+                MerchantRule.objects.filter(to_wallet=origen).update(to_wallet=destino)
+                for rule in MerchantRule.objects.filter(wallet=origen):
+                    # Si `destino` ya tiene la misma regla, manda la suya.
+                    if MerchantRule.objects.filter(
+                        workspace=rule.workspace, key=rule.key, wallet=destino,
+                        card_last4=rule.card_last4, amount=rule.amount,
+                    ).exists():
+                        rule.soft_delete()
+                    else:
+                        rule.wallet = destino
+                        rule.save()
                 inst_qs.update(wallet=destino)
                 children_qs.update(parent=destino)
 

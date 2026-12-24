@@ -47,20 +47,52 @@ def merchant_key(text):
     return " ".join(re.findall(r"[a-z0-9]+", plain))[:100].strip()
 
 
+def can_use_wallet(wallet, user):
+    """Una cartera privada sólo la usa su dueño."""
+    from apps.accounts.models import Wallet
+
+    return wallet is not None and not wallet.is_deleted and (
+        wallet.visibility == Wallet.VISIBILITY_SHARED or wallet.owner_id == user.id
+    )
+
+
+def live_merchant_rules():
+    """Las reglas que todavía llevan a algún lado: ni su categoría ni sus carteras se
+    eliminaron, y la de destino no pasó a ser un grupo (que no recibe movimientos)."""
+    from apps.accounts.models import Wallet
+
+    return (
+        MerchantRule.objects.filter(
+            Q(category__isnull=True) | Q(category__is_deleted=False),
+            Q(to_wallet__isnull=True) | Q(to_wallet__is_deleted=False),
+            Q(wallet__isnull=True) | Q(wallet__is_deleted=False),
+        )
+        .exclude(to_wallet__in=Wallet.objects.filter(parent__isnull=False).values("parent"))
+        .select_related("category", "to_wallet", "wallet")
+    )
+
+
 def merchant_rules(workspace):
-    """Las reglas vigentes, de la más específica a la más general: con "uber" y
-    "uber eats", un "UBER EATS" cae en la segunda."""
-    rules = MerchantRule.objects.filter(
-        workspace=workspace, category__is_deleted=False
-    ).select_related("category")
-    return sorted(rules, key=lambda r: -len(r.key))
+    """Las reglas vigentes, de la más específica a la más general: primero las que piden
+    un monto, después un plástico, después una cartera, y entre iguales el nombre más largo
+    (con "uber" y "uber eats", un "UBER EATS" cae en la segunda)."""
+    rules = live_merchant_rules().filter(workspace=workspace)
+    return sorted(rules, key=lambda r: (
+        r.amount is None, not r.card_last4, r.wallet_id is None, -len(r.key)
+    ))
 
 
-def set_merchant_rule(workspace, merchant, category):
-    """Crea la regla de ese comercio, o le cambia la categoría si ya existe."""
-    rule = MerchantRule.objects.filter(workspace=workspace, key=merchant_key(merchant)).first()
-    rule = rule or MerchantRule(workspace=workspace)
-    rule.merchant, rule.category = merchant.strip(), category
+def set_merchant_rule(workspace, merchant, category, to_wallet=None, *, wallet=None,
+                      card_last4="", amount=None, auto_by=None):
+    """Crea la regla de ese comercio, o le cambia el destino si ya hay una con las mismas
+    condiciones (`wallet`, `card_last4`, `amount`)."""
+    conditions = {"wallet": wallet, "card_last4": card_last4, "amount": amount}
+    rule = MerchantRule.objects.filter(
+        workspace=workspace, key=merchant_key(merchant), **conditions
+    ).first()
+    rule = rule or MerchantRule(workspace=workspace, **conditions)
+    rule.merchant, rule.category, rule.to_wallet = merchant.strip(), category, to_wallet
+    rule.auto_by = auto_by
     rule.save()
     return rule
 
@@ -72,20 +104,47 @@ class CategorySuggestion:
     # Alcanza para registrar sin que nadie la revise: una regla, o un historial
     # de al menos dos compras donde casi siempre se eligió la misma.
     is_clear: bool = False
+    # La regla dice que no es un gasto sino una transferencia a esta cartera.
+    to_wallet: object | None = None
+    rule: MerchantRule | None = None
 
 
-def suggest_category(*, workspace, txn_type, merchant, rules=None):
+def suggest_category(*, workspace, txn_type, merchant, rules=None, user=None, wallet=None,
+                     card_last4="", amount=None):
     """La categoría más probable para un comercio: primero las reglas del usuario y
     después cómo se categorizó antes (la más frecuente entre las transacciones cuya
-    descripción lo contiene). `rules` evita releerlas al sugerir para una lista."""
+    descripción lo contiene). `rules` evita releerlas al sugerir para una lista.
+
+    Las reglas que transfieren sólo se miran si viene `user` (quien va a registrar), y
+    se saltan si esa persona no puede usar la cartera o si es la misma `wallet` del pago.
+    Quien no lo manda sólo sabe crear gastos e ingresos.
+
+    `amount` va en la moneda de la cartera. Una regla que pide un monto, una cartera o
+    un plástico (`card_last4`) no aplica si no se sabe cuál es."""
     key = merchant_key(merchant)
     if not merchant:
         return CategorySuggestion()
 
     for rule in merchant_rules(workspace) if rules is None else rules:
-        # Desde el inicio de una palabra: "cola" no es "Chocolate".
-        if rule.category.type == txn_type and f" {rule.key}" in f" {key}":
-            return CategorySuggestion(rule.category, "rule", True)
+        # Desde el inicio de una palabra: "cola" no es "Chocolate". Vacía calza con todo.
+        if f" {rule.key}" not in f" {key}":
+            continue
+        if rule.amount is not None and rule.amount != amount:
+            continue
+        if rule.wallet_id and (wallet is None or rule.wallet_id != wallet.id):
+            continue
+        if rule.card_last4 and rule.card_last4 != card_last4:
+            continue
+        if rule.to_wallet_id:
+            if (
+                user is not None
+                and txn_type == Transaction.TYPE_EXPENSE
+                and can_use_wallet(rule.to_wallet, user)
+                and (wallet is None or wallet.id != rule.to_wallet_id)
+            ):
+                return CategorySuggestion(rule.category, "rule", True, rule.to_wallet, rule)
+        elif rule.category.type == txn_type:
+            return CategorySuggestion(rule.category, "rule", True, rule=rule)
 
     counts = list(
         Transaction.objects.filter(

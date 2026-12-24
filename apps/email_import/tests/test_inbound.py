@@ -9,7 +9,8 @@ from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase
 
-from apps.accounts.models import Wallet
+from apps.accounts.models import Wallet, WalletCard
+from apps.accounts.services import wallet_card_spending
 from apps.email_import.bank_parsers import ParsedEmail
 from apps.email_import.bank_parsers.bac_credomatic import parse as bac_parse
 from apps.email_import.bank_parsers.banco_agricola import parse as agricola_parse
@@ -20,11 +21,15 @@ from apps.email_import.bank_parsers.siman import parse as siman_parse
 from apps.email_import.models import BankEmailSchema, EmailImportLog
 from apps.email_import.services import (
     WorkspaceNotResolved,
+    claim_auto_registered,
     ingest_inbound_email,
-    settle_email_with,
     resolve_workspace,
+    settle_email_with,
+    undo_auto_register,
 )
+from apps.notifications.models import Notification
 from apps.transactions.models import Category, Transaction
+from apps.transactions.services import set_merchant_rule
 from apps.transactions.models import Transaction
 from apps.workspaces.models import Membership, Workspace
 
@@ -67,7 +72,7 @@ class ParserUnitTests(TestCase):
         body = (
             "Estimado Cliente: WALTER\n \n"
             "Se ha realizado una compra con su tarjeta adicional de Banco CUSCATLAN "
-            "XXXXXXXXXX9126 por USD 13.00 en UNO SAN FERNANDO AHUA el día "
+            "XXXXXXXXXX2222 por USD 13.00 en UNO SAN FERNANDO AHUA el día "
             "2026-09-11 16:35. Consultas al 22122000."
         )
         parsed = cuscatlan_parse(
@@ -76,7 +81,7 @@ class ParserUnitTests(TestCase):
         self.assertEqual(parsed.amount, Decimal("13.00"))
         self.assertEqual(parsed.date, dt.date(2026, 9, 11))
         self.assertEqual(parsed.merchant, "UNO SAN FERNANDO AHUA")
-        self.assertEqual(parsed.card_last4, "9126")
+        self.assertEqual(parsed.card_last4, "2222")
         self.assertEqual(parsed.currency, "USD")
 
     def test_banco_cuscatlan_parser_tarjeta_titular_single_digit_hour(self):
@@ -355,6 +360,108 @@ class IngestServiceTests(TestCase):
         settle_email_with(txn)
         log.refresh_from_db()
         self.assertEqual(log.resulting_transaction, txn)
+
+    def _auto_rule(self, **extra):
+        user = User.objects.create_user("ana", "ana@example.com", "pw")
+        Membership.objects.create(workspace=self.ws, user=user, role=Membership.ROLE_OWNER)
+        home = Wallet.objects.create(workspace=self.ws, name="Apartamento")
+        rule = set_merchant_rule(
+            self.ws, "Starbucks", None, to_wallet=home, auto_by=user,
+            wallet=self.account, card_last4="4321", **extra,
+        )
+        return user, home, rule
+
+    def test_a_rule_can_register_it_alone(self):
+        user, home, rule = self._auto_rule()
+        log = self._ingest()
+        txn = log.resulting_transaction
+        self.assertEqual(log.status, EmailImportLog.STATUS_CONFIRMED)
+        self.assertTrue(log.auto_registered)
+        self.assertEqual(
+            (txn.type, txn.wallet, txn.to_wallet, txn.created_by, txn.amount),
+            (Transaction.TYPE_TRANSFER, self.account, home, user, Decimal("1234.56")),
+        )
+        notice = Notification.objects.get(user=user)
+        self.assertEqual(notice.kind, "import_registered")
+        self.assertIn("Tarjeta → Apartamento", notice.body)
+        # Una segunda igual puede ser la misma: la decide una persona.
+        self.assertEqual(self._ingest().status, EmailImportLog.STATUS_PENDING)
+
+    def test_it_is_not_registered_alone_with_any_doubt(self):
+        user, home, rule = self._auto_rule()
+
+        def stays_pending():
+            log = self._ingest()
+            self.assertEqual(log.status, EmailImportLog.STATUS_PENDING)
+            self.assertFalse(log.auto_registered)
+
+        Wallet.objects.filter(id=self.account.id).update(currency="EUR")
+        stays_pending()
+        Wallet.objects.filter(id=self.account.id).update(currency="USD")
+        # Con la regla de alguien que ya no está en el presupuesto.
+        Membership.objects.filter(user=user).delete()
+        stays_pending()
+        Membership.objects.create(workspace=self.ws, user=user, role=Membership.ROLE_OWNER)
+        # Una más específica que sí pide confirmar.
+        exact = set_merchant_rule(
+            self.ws, "Starbucks", None, to_wallet=home, amount=Decimal("1234.56")
+        )
+        stays_pending()
+        exact.soft_delete()
+        with patch("apps.email_import.services.register_import", side_effect=ValueError):
+            stays_pending()
+        self.assertFalse(Transaction.objects.exists())
+
+    def test_the_shortcut_takes_what_the_email_registered_first(self):
+        self._auto_rule()
+        txn = self._ingest().resulting_transaction
+        amount = Decimal("1234.56")
+        self.assertEqual(claim_auto_registered(wallet=self.account, amount=amount), txn)
+        # Sólo una vez: otra compra igual es otra.
+        self.assertIsNone(claim_auto_registered(wallet=self.account, amount=amount))
+
+    def test_undo_leaves_it_pending(self):
+        user, *_ = self._auto_rule()
+        log = self._ingest()
+        self.assertTrue(undo_auto_register(log))
+        log.refresh_from_db()
+        self.assertEqual(log.status, EmailImportLog.STATUS_PENDING)
+        self.assertIsNone(log.resulting_transaction)
+        self.assertFalse(Transaction.objects.exists())
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.current_balance, 0)
+        self.assertEqual(Notification.objects.get(user=user).status, Notification.STATUS_RESOLVED)
+        self.assertFalse(undo_auto_register(log))
+
+    def test_an_unreadable_email_warns_once_a_day_per_bank(self):
+        user, *_ = self._auto_rule()
+        for _ in range(2):
+            ingest_inbound_email(
+                to=self._to(), sender="alertas@demobank.com", subject="Compra", text="otro formato"
+            )
+        notice = Notification.objects.get(user=user, kind="import_failed")
+        self.assertIn("Demo Bank: «Compra»", notice.body)
+        ingest_inbound_email(to=self._to(), sender="x@otro.com", subject="y", text="z")
+        self.assertEqual(Notification.objects.filter(user=user, kind="import_failed").count(), 2)
+
+    def test_spending_by_card(self):
+        self._auto_rule()
+        WalletCard.objects.create(wallet=self.account, last4="2222", label="Adicional")
+        self._ingest()
+        Transaction.objects.create(
+            wallet=self.account, amount=Decimal("5"), date="2026-01-21",
+            type=Transaction.TYPE_EXPENSE,
+        )
+        Transaction.objects.create(
+            wallet=self.account, amount=Decimal("9"), date="2026-01-21",
+            type=Transaction.TYPE_INCOME,
+        )
+        spent = wallet_card_spending(self.account, dt.date(2026, 1, 1), dt.date(2026, 1, 31))
+        self.assertEqual(
+            [(c["last4"], c["label"], c["total"]) for c in spent["cards"]],
+            [("4321", "", Decimal("1234.56")), ("2222", "Adicional", Decimal("0"))],
+        )
+        self.assertEqual(spent["unknown"], {"total": Decimal("5"), "count": 1})
 
     def test_email_in_another_currency_keeps_it(self):
         Wallet.objects.filter(id=self.account.id).update(currency="EUR")
