@@ -205,9 +205,6 @@ def _settle_with_shortcut(log):
 def settle_email_with(txn):
     """Al revés: el correo llegó unos segundos antes que el atajo. Sólo mira los recién
     llegados, para no saldar uno de otra compra igual."""
-    from apps.notifications.models import Notification
-    from apps.notifications.services import resolve_notifications
-
     log = next(
         (
             log
@@ -225,7 +222,32 @@ def settle_email_with(txn):
     )
     if log is not None:
         _settle(log, txn)
-        resolve_notifications(Notification.KIND_EMAIL_IMPORT_PENDING, log.id)
+        resolve_pending_notification(log)
+
+
+def register_import(log, user, *, wallet, category, amount, date, description):
+    """Crea la transacción de una importación pendiente y la da por confirmada."""
+    txn = Transaction.objects.create(
+        wallet=wallet, category=category, amount=amount, description=description,
+        date=date, created_by=user,
+        source=(
+            Transaction.SOURCE_QUICK_ADD if log.is_from_shortcut else Transaction.SOURCE_EMAIL_IMPORT
+        ),
+    )
+    log.resulting_transaction = txn
+    log.wallet = wallet
+    log.status = EmailImportLog.STATUS_CONFIRMED
+    log.save(update_fields=["resulting_transaction", "wallet", "status", "updated_at"])
+    return txn
+
+
+def resolve_pending_notification(log):
+    """Saca del centro de notificaciones (de TODOS los miembros que la tenían) el
+    "por revisar" de `log`, confirmado o rechazado."""
+    from apps.notifications.models import Notification
+    from apps.notifications.services import resolve_notifications
+
+    resolve_notifications(Notification.KIND_EMAIL_IMPORT_PENDING, log.id)
 
 
 def visible_import_logs(queryset, workspace, user):

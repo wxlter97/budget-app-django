@@ -18,6 +18,13 @@ ya se envió.
 - `category_guessed` en las transacciones: la categoría se adivinó con poca certeza y conviene
   revisarla. Se puede filtrar, y se apaga al guardar con una categoría.
 - `confirm/` acepta `allow_duplicate` para registrar una importación aunque haya otra igual.
+- `quick-add/` responde con otras categorías posibles (`options`) y `quick-add/<id>/category/`
+  cambia la del gasto, o registra el que quedó pendiente. Es lo que usan los botones del aviso
+  del iPhone, con el mismo token y sin abrir la app.
+- `wallets/<id>/reconcile/?balance=`: la diferencia entre lo registrado y el saldo del banco, con
+  los movimientos que la pueden explicar.
+- Aviso cuando dejan de entrar los pagos de una cartera que se registraba sola, por el atajo o
+  por correo (`warn_imports_stopped` para apagarlo).
 
 ### Cambiado
 - `quick-add/`: un gasto que parece repetido queda pendiente en Importaciones (202) en vez de

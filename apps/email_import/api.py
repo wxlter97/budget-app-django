@@ -200,20 +200,6 @@ class ConfirmManyResultSerializer(serializers.Serializer):
     skipped = serializers.ListField(child=serializers.UUIDField())
 
 
-def _create_transaction(log, user, *, wallet, category, amount, date, description):
-    txn = Transaction.objects.create(
-        wallet=wallet, category=category, amount=amount, description=description,
-        date=date, created_by=user,
-        source=(
-            Transaction.SOURCE_QUICK_ADD if log.is_from_shortcut else Transaction.SOURCE_EMAIL_IMPORT
-        ),
-    )
-    log.resulting_transaction = txn
-    log.wallet = wallet
-    log.status = EmailImportLog.STATUS_CONFIRMED
-    log.save(update_fields=["resulting_transaction", "wallet", "status", "updated_at"])
-
-
 def _require_can_confirm(workspace, from_shortcut):
     from apps.billing.services import require_feature_for_workspace
     from apps.common.services import require_module_enabled
@@ -231,15 +217,6 @@ def _require_can_confirm(workspace, from_shortcut):
     # empieza a confirmar montos/fechas mal, un admin apaga "email_import"
     # entero desde el admin sin tocar el código (ver `apps.common.models.ModuleFlag`).
     require_module_enabled("email_import")
-
-
-def _resolve_pending_notification(log):
-    """Saca del centro de notificaciones (de TODOS los miembros que la
-    tenían) el "correo por revisar" de `log`, confirmado o rechazado."""
-    from apps.notifications.models import Notification
-    from apps.notifications.services import resolve_notifications
-
-    resolve_notifications(Notification.KIND_EMAIL_IMPORT_PENDING, log.id)
 
 
 class EmailImportLogViewSet(
@@ -323,14 +300,14 @@ class EmailImportLogViewSet(
             )
 
         with db_transaction.atomic():
-            _create_transaction(
+            services.register_import(
                 log, request.user, wallet=wallet, category=category, amount=amount,
                 date=date, description=description,
             )
             if data.get("rule_merchant"):
                 set_merchant_rule(request.workspace, data["rule_merchant"], category)
 
-        _resolve_pending_notification(log)
+        services.resolve_pending_notification(log)
         return Response(self.get_serializer(log).data)
 
     @extend_schema(request=ConfirmManySerializer, responses=ConfirmManyResultSerializer)
@@ -374,14 +351,14 @@ class EmailImportLogViewSet(
                     ).exists()
                 )
                 if ok:
-                    _create_transaction(
+                    services.register_import(
                         log, request.user, wallet=log.wallet, category=item["category"],
                         amount=log.extracted_amount, date=log.extracted_date,
                         description=log.extracted_merchant,
                     )
             (confirmed if ok else skipped).append(item["id"])
             if ok:
-                _resolve_pending_notification(log)
+                services.resolve_pending_notification(log)
         return Response({"confirmed": confirmed, "skipped": skipped})
 
     @action(detail=True, methods=["post"])
@@ -391,7 +368,7 @@ class EmailImportLogViewSet(
             raise ValidationError(f"El registro no está pendiente (status={log.status}).")
         log.status = EmailImportLog.STATUS_REJECTED
         log.save(update_fields=["status", "updated_at"])
-        _resolve_pending_notification(log)
+        services.resolve_pending_notification(log)
         return Response(self.get_serializer(log).data)
 
     @action(detail=False, methods=["post"], url_path="clear-failed")

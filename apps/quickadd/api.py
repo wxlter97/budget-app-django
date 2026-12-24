@@ -1,10 +1,12 @@
 from decimal import Decimal
 
 from django.core import exceptions as django_exceptions
+from django.db import transaction as db_transaction
+from django.db.models import Count
 from django.utils import timezone
 from drf_spectacular.utils import extend_schema
 from rest_framework import mixins, serializers, viewsets
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
@@ -13,8 +15,17 @@ from rest_framework.views import APIView
 from apps.common.api import HasWorkspaceMembership
 from apps.transactions.models import Category, Transaction
 from apps.email_import.models import EmailImportLog
-from apps.email_import.services import notify_pending_import, settle_email_with
-from apps.transactions.services import find_possible_duplicates, suggest_category
+from apps.email_import.services import (
+    notify_pending_import,
+    register_import,
+    resolve_pending_notification,
+    settle_email_with,
+)
+from apps.transactions.services import (
+    find_possible_duplicates,
+    suggest_category,
+    visible_transactions,
+)
 
 from .authentication import PersonalAccessTokenAuthentication
 from .models import PersonalAccessToken
@@ -121,6 +132,33 @@ def _find_category(*, workspace, txn_type, requested):
     return match or assignable.filter(name__iexact=requested).first()
 
 
+MAX_CATEGORY_OPTIONS = 4  # los botones que muestra un aviso del iPhone
+
+
+def _category_options(token, *, txn_type, exclude=None):
+    """Las categorías que más usa esta persona, para elegir otra desde el aviso."""
+    used = list(
+        visible_transactions(token.workspace, token.user)
+        .filter(
+            type=txn_type,
+            category__is_deleted=False,
+            category__parent__isnull=False,
+            category__is_savings=False,
+            date__gte=timezone.localdate() - timezone.timedelta(days=180),
+        )
+        .exclude(category=exclude)
+        .values("category", "category__name")
+        .annotate(n=Count("id"))
+        .order_by("-n", "category__name")[:MAX_CATEGORY_OPTIONS]
+    )
+    return [{"id": c["category"], "name": c["category__name"]} for c in used]
+
+
+class CategoryOptionSerializer(serializers.Serializer):
+    id = serializers.UUIDField()
+    name = serializers.CharField()
+
+
 class QuickAddSerializer(serializers.Serializer):
     # Texto y no `DecimalField`: el iPhone manda «$12.50».
     amount = serializers.CharField(max_length=40, required=False, allow_blank=True)
@@ -166,6 +204,39 @@ class QuickAddResultSerializer(serializers.Serializer):
     category_guessed = serializers.BooleanField()
     amount = serializers.DecimalField(max_digits=14, decimal_places=2)
     wallet = serializers.CharField()
+    # Otras categorías posibles, para corregirla sin abrir la app.
+    options = CategoryOptionSerializer(many=True)
+
+
+def _registered(token, txn, status):
+    return Response(
+        {
+            "transaction_id": txn.id,
+            "category": txn.category.name if txn.category else "",
+            "category_id": txn.category_id,
+            "category_guessed": txn.category_guessed,
+            "amount": txn.amount,
+            "wallet": txn.wallet.name,
+            "options": _category_options(token, txn_type=txn.type, exclude=txn.category_id),
+        },
+        status=status,
+    )
+
+
+def _pending(token, log, reason):
+    return Response(
+        {
+            "status": "pending",
+            "reason": reason,
+            "detail": PENDING_DETAIL[reason],
+            "import_id": log.id,
+            "options": (
+                _category_options(token, txn_type=Transaction.TYPE_EXPENSE)
+                if reason == "category" else []
+            ),
+        },
+        status=202,
+    )
 
 
 @extend_schema(
@@ -218,7 +289,7 @@ class QuickAddView(APIView):
 
         client_id = data.get("client_id")
         if client_id:
-            replay = self._already_received(workspace, client_id)
+            replay = self._already_received(token, client_id)
             if replay is not None:
                 return replay
 
@@ -287,41 +358,17 @@ class QuickAddView(APIView):
         )
         if is_expense:
             settle_email_with(txn)
-        return self._registered(txn, status=201)
+        return _registered(token, txn, status=201)
 
-    def _registered(self, txn, status):
-        return Response(
-            {
-                "transaction_id": txn.id,
-                "category": txn.category.name if txn.category else "",
-                "category_id": txn.category_id,
-                "category_guessed": txn.category_guessed,
-                "amount": txn.amount,
-                "wallet": txn.wallet.name,
-            },
-            status=status,
-        )
-
-    def _already_received(self, workspace, client_id):
+    def _already_received(self, token, client_id):
         """Lo que se respondió la primera vez, aunque después se haya borrado."""
         txn = Transaction.all_objects.filter(id=client_id).select_related("wallet", "category").first()
         log = None if txn else EmailImportLog.all_objects.filter(id=client_id).first()
         if txn is None and log is None:
             return None
-        if (txn.wallet if txn else log).workspace_id != workspace.id:
+        if (txn.wallet if txn else log).workspace_id != token.workspace_id:
             raise ValidationError({"client_id": "Ya está en uso."})
-        return self._registered(txn, status=200) if txn else self._pending(log, "category")
-
-    def _pending(self, log, reason):
-        return Response(
-            {
-                "status": "pending",
-                "reason": reason,
-                "detail": PENDING_DETAIL[reason],
-                "import_id": log.id,
-            },
-            status=202,
-        )
+        return _registered(token, txn, status=200) if txn else _pending(token, log, "category")
 
     def _leave_pending(self, token, data, date, reason):
         client_id = data.get("client_id")
@@ -347,4 +394,77 @@ class QuickAddView(APIView):
                 extracted_date=date,
             )
             notify_pending_import(pending, title="Gasto por revisar")
-        return self._pending(pending, reason)
+        return _pending(token, pending, reason)
+
+
+class QuickAddCategorySerializer(serializers.Serializer):
+    category = serializers.UUIDField()
+
+
+@extend_schema(
+    tags=["quick-add"],
+    request=QuickAddCategorySerializer,
+    responses={200: QuickAddResultSerializer},
+)
+class QuickAddCategoryView(APIView):
+    """
+    La categoría elegida en el aviso del iPhone, sin abrir la app. ``id`` es el del gasto
+    registrado o el de la importación pendiente (que con esto queda registrada). El token
+    sólo alcanza a lo que entró por el alta rápida en su propia cartera.
+    """
+
+    authentication_classes = [PersonalAccessTokenAuthentication]
+    permission_classes = [IsAuthenticated]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "quick_add"
+
+    def post(self, request, pk):
+        from apps.billing.services import require_feature_for_workspace
+
+        serializer = QuickAddCategorySerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        token: PersonalAccessToken = request.quickadd_token
+        require_feature_for_workspace(token.workspace, "quick_add")
+
+        with db_transaction.atomic():
+            log = (
+                EmailImportLog.objects.select_for_update()
+                .filter(id=pk, wallet=token.wallet, bank_schema__isnull=True)
+                .first()
+            )
+            txn_id = log.resulting_transaction_id if log else pk
+            txn = Transaction.objects.filter(
+                id=txn_id, wallet=token.wallet, source=Transaction.SOURCE_QUICK_ADD
+            ).first() if txn_id else None
+            is_pending = log is not None and log.status == EmailImportLog.STATUS_PENDING
+            if txn is None and not is_pending:
+                raise NotFound("Ese gasto ya no está.")
+
+            category = Category.objects.filter(
+                workspace=token.workspace,
+                type=txn.type if txn else Transaction.TYPE_EXPENSE,
+                parent__isnull=False,
+                id=serializer.validated_data["category"],
+            ).first()
+            if category is None:
+                raise ValidationError({"category": "Esa categoría ya no existe."})
+
+            if txn is not None:
+                txn.category = category
+                txn.category_guessed = False
+                txn.save()
+                return _registered(token, txn, status=200)
+
+            if log.is_other_currency:
+                return _pending(token, log, "currency")
+            if find_possible_duplicates(
+                wallet=log.wallet, amount=log.extracted_amount, date=log.extracted_date
+            ).exists():
+                return _pending(token, log, "duplicate")
+            txn = register_import(
+                log, token.user, wallet=log.wallet, category=category,
+                amount=log.extracted_amount, date=log.extracted_date,
+                description=log.extracted_merchant,
+            )
+            resolve_pending_notification(log)
+            return _registered(token, txn, status=200)

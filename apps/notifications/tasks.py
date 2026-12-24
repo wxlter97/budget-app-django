@@ -18,3 +18,4 @@ def send_daily_reminders():
     services.notify_insights()
     services.notify_monthly_summary()
     services.notify_weekly_summary()
+    services.notify_imports_stopped()

@@ -628,6 +628,97 @@ def notify_weekly_summary(today=None):
         )
 
 
+# Cuánta historia se mira, cuántos días con pagos hacen falta para saber cada cuánto
+# entran, y desde qué silencio se avisa como mínimo.
+IMPORTS_HISTORY_DAYS = 90
+IMPORTS_MIN_DAYS_SEEN = 5
+IMPORTS_MIN_SILENCE_DAYS = 10
+
+
+def _silence_days(days, today):
+    """Días sin que entre nada, o ``None`` si es normal para esta cartera: hace falta el
+    triple de lo que suele pasar entre un pago y otro."""
+    if len(days) < IMPORTS_MIN_DAYS_SEEN:
+        return None
+    first, last = min(days), max(days)
+    usual_gap = (last - first).days / (len(days) - 1)
+    silence = (today - last).days
+    return silence if silence >= max(IMPORTS_MIN_SILENCE_DAYS, usual_gap * 3) else None
+
+
+def notify_imports_stopped(today=None):
+    """Carteras que se registraban solas (por el atajo o por los correos del banco) y de
+    las que hace demasiado que no entra nada: un atajo apagado o un reenvío roto no dan
+    ninguna otra señal. Una vez por silencio, no todos los días."""
+    from apps.accounts.models import Wallet
+    from apps.common.services import disabled_modules
+    from apps.email_import.models import EmailImportLog
+    from apps.quickadd.models import PersonalAccessToken
+    from apps.transactions.models import Transaction
+
+    today = today or timezone.localdate()
+    since = timezone.now() - timezone.timedelta(days=IMPORTS_HISTORY_DAYS)
+
+    def days_of(queryset):
+        # El día en que llegó, no el de la compra. También cuenta lo borrado o rechazado:
+        # prueba que el canal funciona.
+        return {
+            timezone.localtime(created).date()
+            for created in queryset.filter(created_at__gte=since).values_list("created_at", flat=True)
+        }
+
+    emails_off = "email_import" in disabled_modules()
+
+    for membership in _active_memberships():
+        user, workspace = membership.user, membership.workspace
+        if not _get_preference(user).warn_imports_stopped:
+            continue
+        devices = _devices_for(user)
+        by_wallet = {}
+        for token in PersonalAccessToken.objects.filter(workspace=workspace, user=user):
+            by_wallet.setdefault(token.wallet_id, []).append(token)
+
+        wallets = Wallet.objects.filter(workspace=workspace, is_archived=False).filter(
+            Q(visibility=Wallet.VISIBILITY_SHARED) | Q(owner=user)
+        )
+        for wallet in wallets:
+            logs = EmailImportLog.all_objects.filter(wallet=wallet)
+            silences = []
+            if wallet.id in by_wallet:
+                days = days_of(
+                    Transaction.all_objects.filter(
+                        wallet=wallet, source=Transaction.SOURCE_QUICK_ADD
+                    )
+                ) | days_of(logs.filter(bank_schema__isnull=True))
+                last_used = [t.last_used_at for t in by_wallet[wallet.id] if t.last_used_at]
+                if days and last_used:
+                    days.add(timezone.localtime(max(last_used)).date())
+                silences.append(("shortcut", "por el atajo", "el atajo siga activo", days))
+            if not emails_off:
+                silences.append((
+                    "email", "por correo", "el reenvío de los correos del banco siga activo",
+                    days_of(logs.filter(bank_schema__isnull=False)),
+                ))
+            for channel, how, check, days in silences:
+                silence = _silence_days(days, today)
+                if silence is None:
+                    continue
+                _notify(
+                    user, workspace, NotificationLog.KIND_IMPORTS_STOPPED,
+                    f"{wallet.id}:{channel}:{max(days).isoformat()}",
+                    title=f"¿Dejaron de entrar los pagos de {wallet.name}?"[:200],
+                    body=f"Hace {silence} días que no entra ninguno {how}. "
+                    f"Si la usaste, revisá que {check}.",
+                    data={
+                        "type": NotificationLog.KIND_IMPORTS_STOPPED,
+                        "workspace": str(workspace.id),
+                        "wallet": str(wallet.id),
+                        "channel": channel,
+                    },
+                    devices=devices,
+                )
+
+
 def _monthly_summary_text(user, workspace, insights):
     """Gemini conecta los patrones en un solo texto (`apps.ai.summary.
     generate`); si no está disponible, se sigue mandando el texto armado a

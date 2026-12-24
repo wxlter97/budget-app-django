@@ -22,7 +22,7 @@ from apps.billing.api import (
 from apps.email_import.api import InboundEmailWebhookView
 from apps.gamification.api import GamificationSummaryView
 from apps.notifications.api import NotificationPreferenceView
-from apps.quickadd.api import QuickAddView
+from apps.quickadd.api import QuickAddCategoryView, QuickAddView
 from apps.reports.api import (
     BudgetReportView,
     CanAffordView,
@@ -94,6 +94,11 @@ api_v1_patterns = [
         name="email-import-inbound",
     ),
     path("quick-add/", QuickAddView.as_view(), name="quick-add"),
+    path(
+        "quick-add/<uuid:pk>/category/",
+        QuickAddCategoryView.as_view(),
+        name="quick-add-category",
+    ),
     path("module-flags/", ModuleFlagsView.as_view(), name="module-flags"),
     path("ai/status/", AIStatusView.as_view(), name="ai-status"),
     path("ai/receipt/", ReceiptScanView.as_view(), name="ai-receipt"),

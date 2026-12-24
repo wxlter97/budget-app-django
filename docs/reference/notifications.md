@@ -103,6 +103,9 @@ Todo entra por una sola tarea de Celery Beat, `tasks.send_daily_reminders`
    `NotificationPreference.statement_due_days_before` días (default 3).
 5. **`notify_insights`**: patrones de comportamiento de gasto (ver abajo).
 6. **`notify_monthly_summary`**: resumen mensual (ver abajo).
+7. **`notify_imports_stopped`**: carteras que se registraban solas (por el atajo o
+   por correo) sin nada nuevo en al menos 10 días y el triple de lo habitual entre
+   un pago y otro. Una vez por silencio (dedupe por la fecha del último pago).
 
 Todos pasan por `_notify`, que hace tres cosas juntas: registra en
 `NotificationLog` (dedupe), crea la fila en `Notification` (centro de

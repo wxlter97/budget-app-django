@@ -84,6 +84,9 @@ class NotificationPreference(BaseModel):
     warn_statement_cutoff = models.BooleanField(default=True)
     # Resumen de la semana, los lunes (ver `services.notify_weekly_summary`).
     warn_weekly_summary = models.BooleanField(default=True)
+    # Dejaron de entrar los pagos de una cartera que se registraba sola (ver
+    # `services.notify_imports_stopped`).
+    warn_imports_stopped = models.BooleanField(default=True)
 
     def __str__(self):
         return f"Preferencias de {self.user}"
@@ -110,6 +113,7 @@ class NotificationLog(BaseModel):
     KIND_MONTHLY_SUMMARY = "monthly_summary"
     KIND_STATEMENT_CUTOFF = "statement_cutoff"
     KIND_WEEKLY_SUMMARY = "weekly_summary"
+    KIND_IMPORTS_STOPPED = "imports_stopped"
     KIND_CHOICES = [
         (KIND_RECURRING_DUE, "Recurrente por vencer"),
         (KIND_INSTALLMENT_DUE, "Cuota por vencer"),
@@ -122,6 +126,7 @@ class NotificationLog(BaseModel):
         (KIND_MONTHLY_SUMMARY, "Resumen mensual"),
         (KIND_STATEMENT_CUTOFF, "Corte de tarjeta cerca"),
         (KIND_WEEKLY_SUMMARY, "Resumen semanal"),
+        (KIND_IMPORTS_STOPPED, "Dejaron de entrar pagos"),
     ]
 
     user = models.ForeignKey(
@@ -191,6 +196,7 @@ class Notification(BaseModel):
     KIND_MONTHLY_SUMMARY = NotificationLog.KIND_MONTHLY_SUMMARY
     KIND_STATEMENT_CUTOFF = NotificationLog.KIND_STATEMENT_CUTOFF
     KIND_WEEKLY_SUMMARY = NotificationLog.KIND_WEEKLY_SUMMARY
+    KIND_IMPORTS_STOPPED = NotificationLog.KIND_IMPORTS_STOPPED
     KIND_CHOICES = [
         (KIND_INVITATION, "Invitación a un presupuesto"),
         (KIND_EMAIL_IMPORT_PENDING, "Correo bancario por revisar"),

@@ -3,6 +3,7 @@ from decimal import Decimal
 
 from django.contrib.auth import get_user_model
 from django.test import SimpleTestCase
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase
 
@@ -410,3 +411,84 @@ class ParsingTests(SimpleTestCase):
             ("Banco", "Compra en POLLO CON PAPAS, $6.10", "6.10", "POLLO CON PAPAS"),
         ):
             self.assertEqual(parse_notification(title, text), (Decimal(amount), merchant), text)
+
+
+class QuickAddCategoryTests(QuickAddBaseTestCase):
+    """Elegir la categoría desde el aviso del iPhone."""
+
+    def setUp(self):
+        super().setUp()
+        self.transport = Category.objects.create(
+            workspace=self.workspace, name="Transporte", type=Category.TYPE_EXPENSE,
+            parent=self.groceries,
+        )
+        for category, times in ((self.restaurants, 3), (self.transport, 2)):
+            for n in range(times):
+                Transaction.objects.create(
+                    wallet=self.wallet, category=category, amount=Decimal(100 + n),
+                    date=timezone.localdate(), description="viejo",
+                )
+        self._auth(self._issue_token())
+
+    def _choose(self, pk, category):
+        return self.client.post(f"{self.QUICK_ADD_URL}{pk}/category/", {"category": str(category.id)})
+
+    def _add(self, **extra):
+        return self.client.post(self.QUICK_ADD_URL, {"amount": "8.40", "merchant": "Uber", **extra})
+
+    def test_offers_the_other_most_used_categories(self):
+        resp = self._add(category=str(self.restaurants.id))
+        self.assertEqual([o["name"] for o in resp.data["options"]], ["Transporte"])
+
+    def test_changes_the_category(self):
+        txn_id = self._add(category=str(self.restaurants.id)).data["transaction_id"]
+        Transaction.objects.filter(id=txn_id).update(category_guessed=True)
+        resp = self._choose(txn_id, self.transport)
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertEqual(resp.data["category"], "Transporte")
+        txn = Transaction.objects.get(id=txn_id)
+        self.assertEqual(txn.category, self.transport)
+        self.assertFalse(txn.category_guessed)
+
+    def test_choosing_registers_a_pending_one_only_once(self):
+        resp = self._add()
+        self.assertEqual(resp.status_code, 202, resp.data)
+        self.assertEqual([o["name"] for o in resp.data["options"]], ["Restaurantes", "Transporte"])
+        for category in (self.transport, self.restaurants):  # se arrepiente
+            self.assertEqual(self._choose(resp.data["import_id"], category).status_code, 200)
+        txn = Transaction.objects.get(description="Uber")
+        self.assertEqual((txn.category, txn.source), (self.restaurants, Transaction.SOURCE_QUICK_ADD))
+        self.assertFalse(Notification.objects.exclude(status=Notification.STATUS_RESOLVED).exists())
+
+    def test_a_repeated_one_stays_pending(self):
+        import_id = self._add().data["import_id"]
+        Transaction.objects.create(
+            wallet=self.wallet, category=self.transport, amount=Decimal("8.40"),
+            date=timezone.localdate(), description="Uber",
+        )
+        resp = self._choose(import_id, self.transport)
+        self.assertEqual((resp.status_code, resp.data["reason"]), (202, "duplicate"))
+        self.assertEqual(resp.data["options"], [])
+
+    def test_only_reaches_what_the_shortcut_added_to_its_wallet(self):
+        manual = Transaction.objects.filter(source=Transaction.SOURCE_MANUAL).first()
+        self.assertEqual(self._choose(manual.id, self.transport).status_code, 404)
+
+        other = Wallet.objects.create(workspace=self.workspace, name="Otra")
+        txn = Transaction.objects.create(
+            wallet=other, category=self.restaurants, amount=Decimal("1"),
+            date=timezone.localdate(), source=Transaction.SOURCE_QUICK_ADD,
+        )
+        self.assertEqual(self._choose(txn.id, self.transport).status_code, 404)
+
+    def test_rejects_a_category_from_another_budget_or_type(self):
+        txn_id = self._add(category=str(self.restaurants.id)).data["transaction_id"]
+        elsewhere = Workspace.objects.create(name="Otro")
+        group = Category.objects.create(workspace=elsewhere, name="G", type="expense")
+        foreign = Category.objects.create(workspace=elsewhere, name="X", type="expense", parent=group)
+        income_group = Category.objects.create(workspace=self.workspace, name="I", type="income")
+        income = Category.objects.create(
+            workspace=self.workspace, name="Sueldo", type="income", parent=income_group
+        )
+        for category in (foreign, income, self.groceries):
+            self.assertEqual(self._choose(txn_id, category).status_code, 400)
