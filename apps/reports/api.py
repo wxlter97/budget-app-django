@@ -593,6 +593,86 @@ class DebtPlanView(_BaseReportView):
         return Response(DebtPlanSerializer(data).data)
 
 
+class EmergencyWalletSerializer(serializers.Serializer):
+    id = serializers.UUIDField()
+    name = serializers.CharField()
+    balance = _Money()
+
+
+class EmergencyFundSerializer(serializers.Serializer):
+    base_currency = serializers.CharField()
+    months_averaged = serializers.IntegerField()
+    # null sin un mes cerrado de historial.
+    monthly_expenses = _Money(allow_null=True)
+    wallets = EmergencyWalletSerializer(many=True)
+
+
+class EmergencyFundView(_BaseReportView):
+    """El gasto de un mes típico y los ahorros que podrían cubrirlo."""
+
+    @extend_schema(responses=EmergencyFundSerializer)
+    def get(self, request):
+        from . import closing
+
+        data = closing.emergency_fund(request.workspace, request.user)
+        return Response(EmergencyFundSerializer(data).data)
+
+
+class YearBiggestSerializer(serializers.Serializer):
+    id = serializers.UUIDField()
+    name = serializers.CharField()
+    date = serializers.DateField()
+    amount = _Money()
+
+
+class YearCategorySerializer(serializers.Serializer):
+    category = serializers.UUIDField()
+    category_name = serializers.CharField(allow_null=True)
+    spent = _Money()
+
+
+class YearReviewSerializer(serializers.Serializer):
+    year = serializers.IntegerField()
+    until = serializers.DateField()
+    is_closed = serializers.BooleanField()
+    base_currency = serializers.CharField()
+    income = _Money()
+    expenses = _Money()
+    savings = _Money()
+    net = _Money()
+    # El mismo tramo del año anterior; null si no hay gastos de entonces.
+    previous_expenses = _Money(allow_null=True)
+    transactions = serializers.IntegerField()
+    months = CashflowPointSerializer(many=True)
+    best_month = serializers.IntegerField(allow_null=True)
+    priciest_month = serializers.IntegerField(allow_null=True)
+    categories = YearCategorySerializer(many=True)
+    biggest = YearBiggestSerializer(many=True)
+
+
+class YearInputSerializer(serializers.Serializer):
+    year = serializers.IntegerField(min_value=2000, max_value=2100, required=False)
+
+
+class YearReviewView(_BaseReportView):
+    """El año en números. `?year=` (default: el actual)."""
+
+    @extend_schema(
+        parameters=[OpenApiParameter("year", int, description="Default: el actual")],
+        responses=YearReviewSerializer,
+    )
+    def get(self, request):
+        from . import closing
+
+        params = YearInputSerializer(data=request.query_params)
+        params.is_valid(raise_exception=True)
+        year = params.validated_data.get("year")
+        if year and year > timezone.localdate().year:
+            raise ValidationError({"year": "Ese año todavía no empieza."})
+        data = closing.year_review(request.workspace, request.user, year)
+        return Response(YearReviewSerializer(data).data)
+
+
 class MonthForecastSerializer(serializers.Serializer):
     base_currency = serializers.CharField()
     month_end = serializers.DateField()

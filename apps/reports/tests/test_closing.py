@@ -8,7 +8,14 @@ from rest_framework.test import APITestCase
 from apps.accounts.models import Wallet
 from apps.notifications.models import NotificationLog
 from apps.notifications.services import notify_period_review, notify_price_increases
-from apps.reports.closing import fixed_costs, period_review, price_increases, simulate_payoff
+from apps.reports.closing import (
+    emergency_fund,
+    fixed_costs,
+    period_review,
+    price_increases,
+    simulate_payoff,
+    year_review,
+)
 from apps.transactions.models import Category, CategoryBudget, RecurringExpense, Transaction
 from apps.workspaces.models import Membership, Workspace
 
@@ -246,3 +253,45 @@ class DebtPlanTests(ClosingBase):
     def test_without_debts(self):
         data = self.client.get("/api/v1/reports/debt-plan/").data
         self.assertEqual((data["debts"], data["avalanche"]), ([], None))
+
+
+class EmergencyFundTests(ClosingBase):
+    def test_averages_closed_months_only(self):
+        self.wallet("Colchón", purpose=Wallet.PURPOSE_SAVINGS, opening_balance=D("900"))
+        self.wallet("Vacía", purpose=Wallet.PURPOSE_SAVINGS)
+        self.spend("200", dt.date(2026, 2, 10))
+        self.spend("400", dt.date(2026, 3, 10))
+        self.spend("999", dt.date(2026, 4, 1))
+        data = emergency_fund(self.ws, self.user, today=TODAY)
+        self.assertEqual((data["months_averaged"], data["monthly_expenses"]), (2, 300))
+        self.assertEqual([(w["name"], w["balance"]) for w in data["wallets"]], [("Colchón", 900)])
+
+    def test_without_history(self):
+        self.assertIsNone(self.client.get("/api/v1/reports/emergency-fund/").data["monthly_expenses"])
+
+
+class YearReviewTests(ClosingBase):
+    def test_compares_the_same_stretch_of_last_year(self):
+        self.spend("100", dt.date(2025, 2, 1))
+        self.spend("5000", dt.date(2025, 11, 1))
+        self.spend("300", dt.date(2026, 1, 5), description="Silla")
+        self.spend("80", dt.date(2026, 2, 5), self.category("Ocio"))
+        self.spend("900", dt.date(2026, 4, 2))
+        self.spend("70", dt.date(2026, 4, 20))
+        data = year_review(self.ws, self.user, today=TODAY)
+        self.assertEqual((data["expenses"], data["previous_expenses"]), (1280, 100))
+        self.assertFalse(data["is_closed"])
+        self.assertEqual(len(data["months"]), 4)
+        # Abril va a medias.
+        self.assertEqual((data["priciest_month"], data["best_month"]), (1, 2))
+        self.assertEqual([c["category_name"] for c in data["categories"]], ["Comida", "Ocio"])
+        self.assertEqual([b["amount"] for b in data["biggest"]], [900, 300, 80])
+
+    def test_closed_year(self):
+        self.spend("100", dt.date(2025, 2, 1))
+        data = year_review(self.ws, self.user, 2025, today=TODAY)
+        self.assertEqual((data["is_closed"], len(data["months"]), data["previous_expenses"]), (True, 12, None))
+
+    def test_endpoint(self):
+        self.assertEqual(self.client.get("/api/v1/reports/year-review/").status_code, 200)
+        self.assertEqual(self.client.get("/api/v1/reports/year-review/?year=2099").status_code, 400)
