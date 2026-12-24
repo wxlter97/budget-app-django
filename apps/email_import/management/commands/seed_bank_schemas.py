@@ -23,6 +23,8 @@ from apps.email_import.models import BankEmailSchema
 BANKS: dict[str, str | None] = {
     # info@baccredomatic.com -- parser: bank_parsers/bac_credomatic.py
     "Banco de América Central": r"@baccredomatic\.com",
+    # canalesdigitales@notificacionesbancoagricola.com -- parser: bank_parsers/banco_agricola.py
+    "Banco Agrícola": r"@notificacionesbancoagricola\.com",
     # notificaciones@bancocuscatlan.com -- parser: bank_parsers/banco_cuscatlan.py
     "Banco Cuscatlán": r"@bancocuscatlan\.com",
     # no-reply@simaninternet.net -- parser: bank_parsers/siman.py

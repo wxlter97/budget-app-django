@@ -10,6 +10,12 @@ de la del frontend (`moneyapp`, que tiene su propio changelog).
 Para "qué falta"/planeamiento ver `ROADMAP.md`. Este archivo es sólo lo que
 ya se envió.
 
+## [1.18.1] - 2026-12-24
+
+### Agregado
+- Importación por correo: se leen los avisos de compra con tarjeta de crédito de Banco Agrícola.
+  Después del deploy hay que correr `seed_bank_schemas` para activarlo.
+
 ## [1.18.0] - 2026-12-24
 
 ### Agregado

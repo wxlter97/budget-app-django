@@ -12,6 +12,7 @@ from rest_framework.test import APITestCase
 from apps.accounts.models import Wallet
 from apps.email_import.bank_parsers import ParsedEmail
 from apps.email_import.bank_parsers.bac_credomatic import parse as bac_parse
+from apps.email_import.bank_parsers.banco_agricola import parse as agricola_parse
 from apps.email_import.bank_parsers.banco_cuscatlan import parse as cuscatlan_parse
 from apps.email_import.bank_parsers.demo_bank import parse as demo_parse
 from apps.email_import.bank_parsers.nu_style import parse as nu_parse
@@ -112,6 +113,33 @@ class ParserUnitTests(TestCase):
 
         with self.assertRaises(ParseError):
             cuscatlan_parse("x", "nada que ver aquí", "notificaciones@bancocuscatlan.com")
+
+    def test_banco_agricola_parser(self):
+        body = (
+            "\t\n\n*Estimado(a) CLIENTE*\n\nPor este medio deseamos informarle que su tarjeta de\n"
+            "crédito 1234 ha realizado una COMPRA por USD {} en {}.\n\n"
+            "Fecha/Hora: 17/12/2026 14:06:09\n\nProtéjase contra fraudes electrónicos."
+        )
+        cases = [
+            ("3.25", "3.25", "MC DONALDS SALVADOR DE SAN SALVADOR SV"),
+            ("4", "4", "BOMBOM SUC. ESCALON SAN SALVADOR SV"),
+            ("3.3", "3.30", "N1CO*WAZZUP DOG SAN SALVADOR SV"),
+            ("2,000", "2000", "WOMPI TRADER SA DE C.V. SV"),
+        ]
+        for written, amount, merchant in cases:
+            with self.subTest(written):
+                parsed = agricola_parse("x", body.format(written, merchant), "x")
+                self.assertEqual(parsed.amount, Decimal(amount))
+                self.assertEqual(parsed.date, dt.date(2026, 12, 17))
+                self.assertEqual(parsed.merchant, merchant)
+                self.assertEqual(parsed.card_last4, "1234")
+                self.assertEqual(parsed.currency, "USD")
+
+    def test_banco_agricola_parser_ignores_other_notices(self):
+        from apps.email_import.bank_parsers import ParseError
+
+        with self.assertRaises(ParseError):
+            agricola_parse("Inicio de sesión", "Hemos detectado un nuevo inicio de sesión", "x")
 
     def test_bac_credomatic_parser_amex(self):
         body = (
