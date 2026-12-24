@@ -63,6 +63,7 @@ class SeedBankSchemasTests(TestCase):
         call_command("seed_bank_schemas")
         cases = {
             "Banco de América Central": "BAC Credomatic <info@baccredomatic.com>",
+            "Banco Agrícola": "<canalesdigitales@notificacionesbancoagricola.com>",
             "Banco Cuscatlán": "Banco Cuscatlán <notificaciones@bancocuscatlan.com>",
             "Siman": "SIMAN <no-reply@simaninternet.net>",
         }

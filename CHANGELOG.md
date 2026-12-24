@@ -13,8 +13,12 @@ ya se envió.
 ## [1.18.1] - 2026-12-24
 
 ### Agregado
-- Importación por correo: se leen los avisos de compra con tarjeta de crédito de Banco Agrícola.
-  Después del deploy hay que correr `seed_bank_schemas` para activarlo.
+- Importación por correo: se leen los avisos de compra con tarjeta de crédito de Banco Agrícola, y
+  el segundo aviso de BAC («Sistema de Alertas»), el de los estacionamientos.
+  Después del deploy hay que correr `seed_bank_schemas --actualizar` para activarlos.
+
+### Corregido
+- Los avisos de BAC se leen aunque la tabla llegue con negritas o en una sola línea.
 
 ## [1.18.0] - 2026-12-24
 

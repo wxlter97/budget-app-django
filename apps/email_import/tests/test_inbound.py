@@ -184,6 +184,41 @@ class ParserUnitTests(TestCase):
         with self.assertRaises(ParseError):
             bac_parse("x", body + "Rechazada", "x")
 
+    def test_bac_credomatic_parser_html_converted_to_text(self):
+        # Con el texto real: encabezados en negrita, y en una línea o en varias.
+        body = (
+            "Se acaba de realizar una compra con tu tarjeta *VISA* terminada en *0585*\n\n"
+            "*Detalles del movimiento:*\n\n*Comercio*\n\n*Monto*\n\nN1CO*SELECTOS II\n\n8.10\n\n"
+            "*Fecha y hora*\n\n2026/12/13-18:28:00\n\n*Tipo de la compra*\n\n*Estado*\n\n"
+            "Tarjeta Presente\n\nAprobada"
+        )
+        for text in (body, body.replace("\n\n", " ")):
+            parsed = bac_parse("Alerta PRF BAC Credomatic", text, "info@baccredomatic.com")
+            self.assertEqual(parsed.amount, Decimal("8.10"))
+            self.assertEqual(parsed.date, dt.date(2026, 12, 13))
+            self.assertEqual(parsed.merchant, "N1CO*SELECTOS II")
+            self.assertEqual(parsed.card_last4, "0585")
+
+    def test_bac_credomatic_parser_sistema_de_alertas(self):
+        from apps.email_import.bank_parsers import ParseError
+
+        body = (
+            "Sistema de Alertas BAC Credomatic\n\n9655 :\n\nDetalle de Criterios\n"
+            "Le informa que se ha realizado la siguiente transacción con su tarjeta 9655\n\n"
+            "Detalle de Transacciones\nFecha\tMoneda\tMonto\tComercio\tEstado\n"
+            "20/12/26 00:00\tDólar\t0.50\tCOMPASS LAS RAMBLAS\tAprobado\n\n"
+            "Para consultas y/o transacciones no reconocidas"
+        )
+        parsed = bac_parse("x", body, "PRF_Informa@baccredomatic.sv")
+        self.assertEqual(parsed.amount, Decimal("0.50"))
+        self.assertEqual(parsed.date, dt.date(2026, 12, 20))
+        self.assertEqual(parsed.merchant, "COMPASS LAS RAMBLAS")
+        self.assertEqual(parsed.card_last4, "9655")
+        self.assertEqual(parsed.currency, "USD")
+        for other in (body.replace("Aprobado", "Rechazado"), body.replace("Dólar", "Colón")):
+            with self.assertRaises(ParseError):
+                bac_parse("x", other, "x")
+
     def test_bac_credomatic_parser_raises_on_garbage(self):
         from apps.email_import.bank_parsers import ParseError
 
