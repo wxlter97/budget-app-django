@@ -1574,19 +1574,6 @@ class CoverBudgetSerializer(serializers.Serializer):
         return attrs
 
 
-# Cuántos períodos hacia adelante puede materializar `set_forward` como
-# máximo en una sola llamada, para no crear filas indefinidamente si el
-# usuario nunca vuelve a tocar esa categoría -- aprox. 3 años de margen en
-# cada cadencia, no un número fijo de filas (36 meses son ~156 semanas).
-FORWARD_HORIZON_BY_PERIOD = {
-    periods.DAILY: 365 * 3,
-    periods.WEEKLY: 52 * 3,
-    periods.BIWEEKLY: 26 * 3,
-    periods.MONTHLY: 36,
-    periods.YEARLY: 3,
-}
-
-
 class CategoryBudgetViewSet(WorkspaceScopedViewSet):
     serializer_class = CategoryBudgetSerializer
     queryset = CategoryBudget.objects.select_related("workspace", "category").all()
@@ -1633,7 +1620,7 @@ class CategoryBudgetViewSet(WorkspaceScopedViewSet):
 
         periods_touched = 1
         cursor = start
-        for _ in range(FORWARD_HORIZON_BY_PERIOD[budget_period]):
+        for _ in range(services.FORWARD_HORIZON_BY_PERIOD[budget_period]):
             cursor = periods.next_period_start(cursor, budget_period)
             future = CategoryBudget.objects.filter(category=category, period_start=cursor).first()
             if future is None:
@@ -1705,9 +1692,9 @@ class RecurringExpenseSerializer(WorkspaceScopedSerializerMixin, serializers.Mod
         model = RecurringExpense
         fields = (
             "id", "type", "name", "category", "wallet", "to_wallet", "amount", "frequency",
-            "next_due_date", "is_active", "created_at", "updated_at",
+            "next_due_date", "is_active", "reserved_amount", "created_at", "updated_at",
         )
-        read_only_fields = ("id", "created_at", "updated_at")
+        read_only_fields = ("id", "reserved_amount", "created_at", "updated_at")
 
     def validate(self, attrs):
         attrs = super().validate(attrs)
@@ -1807,6 +1794,10 @@ class RecurringSuggestionDismissSerializer(serializers.Serializer):
     amount = serializers.DecimalField(max_digits=14, decimal_places=2)
 
 
+class ReserveSerializer(serializers.Serializer):
+    enabled = serializers.BooleanField()
+
+
 class RecurringExpenseViewSet(WorkspaceScopedViewSet):
     serializer_class = RecurringExpenseSerializer
     queryset = RecurringExpense.objects.select_related(
@@ -1820,6 +1811,53 @@ class RecurringExpenseViewSet(WorkspaceScopedViewSet):
         `POST /recurring-expenses/` con estos mismos datos."""
         data = services.detect_recurring_candidates(request.workspace, request.user)
         return Response(RecurringSuggestionSerializer(data, many=True).data)
+
+    def perform_update(self, serializer):
+        # Lo apartado depende del monto, la frecuencia y la categoría: se saca con los
+        # datos viejos y se vuelve a poner con los nuevos.
+        reserved = serializer.instance.reserved_amount > 0
+        if reserved:
+            services.set_reserve(serializer.instance, False)
+        recurring = serializer.save()
+        if reserved and self._can_reserve(recurring):
+            services.set_reserve(recurring, True)
+
+    def perform_destroy(self, instance):
+        if instance.reserved_amount:
+            services.set_reserve(instance, False)
+        super().perform_destroy(instance)
+
+    @staticmethod
+    def _can_reserve(recurring):
+        from apps.reports.closing import PERIODS_PER_YEAR
+
+        return (
+            recurring.is_active
+            and recurring.type == RecurringExpense.TYPE_EXPENSE
+            and recurring.category_id is not None
+            and not recurring.category.is_savings
+            and services.recurring_per_year(recurring.frequency)
+            < PERIODS_PER_YEAR[recurring.workspace.budget_period]
+        )
+
+    @extend_schema(request=ReserveSerializer, responses=RecurringExpenseSerializer)
+    @action(detail=True, methods=["post"])
+    def reserve(self, request, pk=None):
+        """Suma (o quita) al presupuesto de su categoría la parte de este pago que toca
+        apartar en cada período."""
+        serializer = ReserveSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        recurring = self.get_object()
+        enabled = serializer.validated_data["enabled"]
+        if enabled:
+            if not self._can_reserve(recurring):
+                raise ValidationError({"detail": "Este pago no necesita apartarse por partes."})
+            if not request.workspace.rollover_surplus:
+                raise ValidationError(
+                    {"detail": "Encendé «Acumular sobrante» en Ajustar presupuesto para poder juntarlo."}
+                )
+        services.set_reserve(recurring, enabled)
+        return Response(self.get_serializer(recurring).data)
 
     @action(detail=False, methods=["post"], url_path="dismiss-suggestion")
     def dismiss_suggestion(self, request):

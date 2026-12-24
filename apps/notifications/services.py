@@ -352,6 +352,62 @@ def notify_budget_thresholds():
             )
 
 
+def notify_price_increases():
+    """Suscripciones y pagos fijos que cobraron más que las veces anteriores."""
+    from apps.reports.closing import price_increases
+
+    for membership in _active_memberships():
+        user, workspace = membership.user, membership.workspace
+        if not _get_preference(user).warn_insights:
+            continue
+        devices = _devices_for(user)
+        for item in price_increases(workspace, user):
+            _notify(
+                user, workspace, NotificationLog.KIND_PRICE_INCREASE, item["key"][:200],
+                title=f"{item['name']} subió de precio",
+                body=(
+                    f"De {_fmt_amount(item['old_amount'])} a {_fmt_amount(item['new_amount'])} "
+                    f"{item['currency']} — {workspace.name}"
+                ),
+                data={"type": NotificationLog.KIND_PRICE_INCREASE, "workspace": str(workspace.id)},
+                devices=devices,
+            )
+
+
+def notify_period_review(today=None):
+    """El primer día de un período mensual o más largo, invita a cerrar el anterior. En los
+    cortos sería un aviso por semana o por día: ahí está sólo en la app."""
+    today = today or timezone.localdate()
+    for membership in _active_memberships():
+        user, workspace = membership.user, membership.workspace
+        if workspace.budget_period not in (periods.MONTHLY, periods.YEARLY):
+            continue
+        if periods.period_start(today, workspace.budget_period) != today:
+            continue
+        if not _get_preference(user).warn_budget:
+            continue
+        start = periods.previous_period_start(today, workspace.budget_period)
+        totals = budget_vs_actual(workspace, user, start)["totals"]
+        if totals["budgeted"] <= 0:
+            continue
+        left = totals["remaining"]
+        result = (
+            f"Te sobraron {_fmt_amount(left)}" if left >= 0 else f"Te pasaste {_fmt_amount(-left)}"
+        )
+        _notify(
+            user, workspace, NotificationLog.KIND_PERIOD_REVIEW,
+            f"{workspace.id}:{start.isoformat()}",
+            title=f"Cerrá {periods.label(start, workspace.budget_period).lower()}",
+            body=f"{result} {workspace.base_currency}. Mirá qué ajustar — {workspace.name}",
+            data={
+                "type": NotificationLog.KIND_PERIOD_REVIEW,
+                "workspace": str(workspace.id),
+                "period_start": start.isoformat(),
+            },
+            devices=_devices_for(user),
+        )
+
+
 def notify_low_balance():
     """Carteras visibles con `low_balance_threshold` fijado cuyo
     `current_balance` ya cayó por debajo. Se avisa como mucho una vez por

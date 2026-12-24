@@ -119,6 +119,8 @@ class NotificationLog(BaseModel):
     KIND_WEEKLY_SUMMARY = "weekly_summary"
     KIND_IMPORTS_STOPPED = "imports_stopped"
     KIND_IMPORT_FAILED = "import_failed"
+    KIND_PRICE_INCREASE = "price_increase"
+    KIND_PERIOD_REVIEW = "period_review"
     KIND_CHOICES = [
         (KIND_RECURRING_DUE, "Recurrente por vencer"),
         (KIND_INSTALLMENT_DUE, "Cuota por vencer"),
@@ -133,6 +135,8 @@ class NotificationLog(BaseModel):
         (KIND_WEEKLY_SUMMARY, "Resumen semanal"),
         (KIND_IMPORTS_STOPPED, "Dejaron de entrar pagos"),
         (KIND_IMPORT_FAILED, "Correo del banco sin leer"),
+        (KIND_PRICE_INCREASE, "Pago fijo que subió"),
+        (KIND_PERIOD_REVIEW, "Período por cerrar"),
     ]
 
     user = models.ForeignKey(
@@ -206,6 +210,8 @@ class Notification(BaseModel):
     KIND_WEEKLY_SUMMARY = NotificationLog.KIND_WEEKLY_SUMMARY
     KIND_IMPORTS_STOPPED = NotificationLog.KIND_IMPORTS_STOPPED
     KIND_IMPORT_FAILED = NotificationLog.KIND_IMPORT_FAILED
+    KIND_PRICE_INCREASE = NotificationLog.KIND_PRICE_INCREASE
+    KIND_PERIOD_REVIEW = NotificationLog.KIND_PERIOD_REVIEW
     KIND_CHOICES = [
         (KIND_INVITATION, "Invitación a un presupuesto"),
         (KIND_EMAIL_IMPORT_PENDING, "Correo bancario por revisar"),

@@ -12,6 +12,8 @@ def send_daily_reminders():
     no por día -- ver `services.notify_insights`)."""
     services.notify_due_items()
     services.notify_budget_thresholds()
+    services.notify_price_increases()
+    services.notify_period_review()
     services.notify_low_balance()
     services.notify_statement_due()
     services.notify_statement_cutoff()

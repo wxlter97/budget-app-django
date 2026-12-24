@@ -285,6 +285,7 @@ def export_backup(workspace):
                 "frequency": r.frequency,
                 "next_due_date": _iso(r.next_due_date),
                 "is_active": r.is_active,
+                "reserved_amount": _dec(r.reserved_amount),
             }
             for r in recurring
         ],
@@ -655,6 +656,7 @@ def import_backup(workspace, data, requesting_user):
                     frequency=row["frequency"],
                     next_due_date=row["next_due_date"],
                     is_active=_coalesce(row, "is_active", True),
+                    reserved_amount=_coalesce(row, "reserved_amount", 0),
                 )
                 for row in recurring_rows
             ],
