@@ -1,4 +1,5 @@
 import datetime as dt
+from decimal import Decimal
 
 from django.contrib.auth import get_user_model
 from rest_framework import status
@@ -6,6 +7,7 @@ from rest_framework.test import APITestCase
 
 from apps.accounts.models import Wallet
 from apps.email_import.models import BankEmailSchema, EmailImportLog
+from apps.email_import.services import auto_register
 from apps.transactions.models import Category, Transaction
 from apps.workspaces.models import Membership, Workspace
 
@@ -297,8 +299,47 @@ class EmailImportNotificationTests(APITestCase):
             extracted_amount="123.45", extracted_merchant="SUPERMERCADO",
             extracted_date=dt.date(2026, 1, 20),
         )
+        log.refresh_from_db()
         notify_pending_import(log)
         return log
+
+    def _pushed(self, from_shortcut=False):
+        """A quiénes les llega el push de una importación nueva."""
+        from unittest.mock import patch
+
+        from apps.email_import.services import notify_pending_import
+        from apps.notifications.models import PushDevice
+
+        for user in (self.owner, self.member):
+            PushDevice.objects.get_or_create(user=user, token=f"t-{user.id}", platform="web")
+        log = EmailImportLog.objects.create(
+            workspace=self.ws, bank_schema=None if from_shortcut else self.schema, wallet=self.wallet,
+            extracted_amount=Decimal("31.12"), extracted_merchant="ANDA",
+            extracted_date=dt.date(2026, 1, 20),
+        )
+        with patch("apps.notifications.services.send_push") as send:
+            with self.captureOnCommitCallbacks() as callbacks:
+                notify_pending_import(log)
+            send.assert_not_called()  # recién cuando se guardó
+            for callback in callbacks:
+                callback()
+        for call in send.call_args_list:
+            self.assertEqual(call.kwargs["body"], "ANDA: 31.12 USD — Casa")
+            self.assertEqual(call.kwargs["data"]["log_id"], str(log.id))
+        return {device.user_id for call in send.call_args_list for device in call.args[0]}
+
+    def test_pushes_to_every_member(self):
+        self.assertEqual(self._pushed(), {self.owner.id, self.member.id})
+
+    def test_push_can_be_turned_off_but_the_notice_stays(self):
+        from apps.notifications.models import Notification, NotificationPreference
+
+        NotificationPreference.objects.create(user=self.member, push_imports=False)
+        self.assertEqual(self._pushed(), {self.owner.id})
+        self.assertTrue(Notification.objects.filter(user=self.member).exists())
+
+    def test_no_push_for_the_shortcut(self):
+        self.assertEqual(self._pushed(from_shortcut=True), set())
 
     def test_notifies_every_active_member_not_just_the_owner(self):
         from apps.notifications.models import Notification
@@ -412,6 +453,147 @@ class ConfirmManyTests(EmailImportBase):
         )
         self.assertEqual(resp.status_code, 200, resp.data)
         self.assertEqual((resp.data["suggested_category_name"], resp.data["suggested_by"]), ("Café", "rule"))
+
+    def _apartment(self, **kw):
+        return Wallet.objects.create(workspace=self.ws_a, name="Apartamento", **kw)
+
+    def test_confirms_as_a_transfer_with_every_detail(self):
+        apartment = self._apartment()
+        log = self._pending(extracted_merchant="ANDA PAGO AUTOMATICO")
+        body = {
+            "type": "transfer", "to_wallet": str(apartment.id), "category": str(self.category_a.id),
+            "tag_names": ["renta"], "counts_toward_budget": True, "rule_merchant": "Anda",
+        }
+        resp = self.client.post(f"{self.URL}{log.id}/confirm/", body, format="json")
+        self.assertEqual(resp.status_code, 200, resp.data)
+        log.refresh_from_db()
+        txn = log.resulting_transaction
+        self.assertEqual(
+            (txn.type, txn.wallet, txn.to_wallet, txn.category, txn.source, txn.created_by),
+            ("transfer", self.account_a, apartment, self.category_a, "email_import", self.alice),
+        )
+        self.assertEqual([t.name for t in txn.tags.all()], ["renta"])
+        self.assertTrue(txn.counts_toward_budget)
+
+        # La siguiente ya llega lista, y como transferencia.
+        nxt = self._pending(extracted_merchant="ANDA PAGO AUTOMATICO", extracted_amount="31.12")
+        data = self.client.get(f"{self.URL}{nxt.id}/").data
+        self.assertIsNone(data["needs_review"])
+        self.assertIsNone(data["suggested_category"])
+        self.assertEqual(data["suggested_transfer"], {
+            "to_wallet": str(apartment.id), "to_wallet_name": "Apartamento",
+            "category": str(self.category_a.id), "category_name": "Super",
+        })
+        resp = self.client.post(f"{self.URL}{nxt.id}/confirm/", {})
+        self.assertEqual(resp.status_code, 200, resp.data)
+        nxt.refresh_from_db()
+        self.assertEqual(nxt.resulting_transaction.to_wallet, apartment)
+
+    def test_the_rule_can_be_only_for_that_amount_and_wallet(self):
+        apartment = self._apartment()
+        other_card = Wallet.objects.create(workspace=self.ws_a, name="Otra")
+
+        def pending(amount, wallet=self.account_a):
+            return self._pending(extracted_merchant="ANDA", extracted_amount=amount, wallet=wallet)
+
+        def suggests(log):
+            return self.client.get(f"{self.URL}{log.id}/").data["suggested_transfer"] is not None
+
+        resp = self.client.post(
+            f"{self.URL}{pending('31.12').id}/confirm/",
+            {
+                "type": "transfer", "to_wallet": str(apartment.id), "rule_merchant": "Anda",
+                "rule_same_amount": True, "rule_same_wallet": True,
+            },
+            format="json",
+        )
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertTrue(suggests(pending("31.12")))
+        self.assertFalse(suggests(pending("2.39")))
+        self.assertFalse(suggests(pending("31.12", other_card)))
+
+    def test_the_rule_can_be_for_one_card_and_any_merchant(self):
+        apartment = self._apartment()
+
+        def pending(merchant, last4):
+            return self._pending(
+                extracted_merchant=merchant, extracted_last4=last4, wallet=self.account_a
+            )
+
+        def confirm(log):
+            return self.client.post(
+                f"{self.URL}{log.id}/confirm/",
+                {
+                    "type": "transfer", "to_wallet": str(apartment.id), "rule_merchant": "",
+                    "rule_same_card": True, "allow_duplicate": True,
+                },
+                format="json",
+            )
+
+        self.assertEqual(confirm(pending("PUMA", "")).status_code, 400)
+        resp = confirm(pending("PUMA", "2222"))
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertEqual(resp.data["extracted_last4"], "2222")
+
+        def suggests(log):
+            return self.client.get(f"{self.URL}{log.id}/").data["suggested_transfer"] is not None
+
+        self.assertTrue(suggests(pending("TEXACO", "2222")))
+        self.assertFalse(suggests(pending("TEXACO", "1111")))
+
+    def test_the_rule_can_register_the_next_ones_and_be_undone(self):
+        apartment = self._apartment()
+        resp = self.client.post(
+            f"{self.URL}{self._pending(extracted_merchant='ANDA').id}/confirm/",
+            {
+                "type": "transfer", "to_wallet": str(apartment.id), "rule_merchant": "Anda",
+                "rule_auto_confirm": True,
+            },
+            format="json",
+        )
+        self.assertEqual(resp.status_code, 200, resp.data)
+        rule = self.client.get("/api/v1/merchant-rules/").data["results"][0]
+        self.assertTrue(rule["auto_confirm"])
+
+        log = self._pending(extracted_merchant="ANDA", extracted_amount=Decimal("7.00"))
+        self.assertTrue(auto_register(log))
+        url = f"{self.URL}{log.id}/"
+        self.assertTrue(self.client.get(url).data["auto_registered"])
+        self.assertEqual(self.client.post(f"{url}undo/").data["status"], "pending")
+        self.assertEqual(self.client.post(f"{url}undo/").status_code, 400)
+
+        rule_url = f"/api/v1/merchant-rules/{rule['id']}/"
+        resp = self.client.patch(rule_url, {"merchant": "Anda pago"}, format="json")
+        self.assertTrue(resp.data["auto_confirm"])
+        resp = self.client.patch(rule_url, {"auto_confirm": False}, format="json")
+        self.assertFalse(resp.data["auto_confirm"])
+
+    def test_a_transfer_needs_another_wallet(self):
+        for to_wallet in ({}, {"to_wallet": str(self.account_a.id)}, {"to_wallet": str(self.account_b.id)}):
+            log = self._pending()
+            resp = self.client.post(
+                f"{self.URL}{log.id}/confirm/", {"type": "transfer", **to_wallet}, format="json"
+            )
+            self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertEqual(Transaction.objects.count(), 0)
+
+    def test_confirm_many_registers_transfers(self):
+        apartment = self._apartment()
+        private = self._apartment(visibility="private", owner=self.bob)
+
+        def send(log, **item):
+            return self.client.post(
+                f"{self.URL}confirm-many/", {"items": [{"id": str(log.id), **item}]}, format="json"
+            )
+
+        log = self._pending()
+        self.assertEqual(send(log).status_code, 400)
+        self.assertEqual(send(log, to_wallet=str(private.id)).status_code, 400)
+        self.assertEqual(send(log, to_wallet=str(self.account_a.id)).data["confirmed"], [])
+        resp = send(log, to_wallet=str(apartment.id))
+        self.assertEqual(len(resp.data["confirmed"]), 1, resp.data)
+        txn = Transaction.objects.get()
+        self.assertEqual((txn.type, txn.to_wallet, txn.category), ("transfer", apartment, None))
 
     def test_listing_does_not_reread_the_rules_for_each_email(self):
         from django.db import connection

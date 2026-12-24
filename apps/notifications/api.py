@@ -110,6 +110,7 @@ class NotificationPreferenceSerializer(serializers.ModelSerializer):
             "warn_statement_cutoff",
             "warn_weekly_summary",
             "warn_imports_stopped",
+            "push_imports",
         )
 
     def validate_budget_threshold_pct(self, value):

@@ -9,7 +9,7 @@ from rest_framework.test import APITestCase
 
 from apps.accounts.models import Wallet
 from apps.common.models import ModuleFlag
-from apps.email_import.models import EmailImportLog
+from apps.email_import.models import BankEmailSchema, EmailImportLog
 from apps.notifications.models import Notification
 from apps.quickadd.models import PersonalAccessToken
 from apps.quickadd.parsing import parse_amount, parse_currency, parse_notification
@@ -102,6 +102,16 @@ class QuickAddViewTests(QuickAddBaseTestCase):
         )
         self.assertEqual(resp.status_code, status.HTTP_201_CREATED, resp.data)
         self.assertEqual(resp.data["category"], "Restaurantes")
+
+    def test_a_rule_can_register_it_as_a_transfer(self):
+        home = Wallet.objects.create(workspace=self.workspace, name="Apartamento")
+        MerchantRule.objects.create(workspace=self.workspace, merchant="Anda", to_wallet=home)
+        self._auth(self._issue_token())
+        resp = self.client.post(self.QUICK_ADD_URL, {"amount": "2.39", "merchant": "ANDA PAGO"})
+        self.assertEqual(resp.status_code, status.HTTP_201_CREATED, resp.data)
+        self.assertEqual((resp.data["category"], resp.data["options"]), ("Apartamento", []))
+        txn = Transaction.objects.get()
+        self.assertEqual((txn.type, txn.to_wallet, txn.category_guessed), ("transfer", home, False))
 
     def test_unknown_merchant_is_left_pending_only_once(self):
         self._auth(self._issue_token())
@@ -212,6 +222,22 @@ class QuickAddNeverLosesTests(QuickAddBaseTestCase):
 
     def _add(self, **body):
         return self.client.post(self.QUICK_ADD_URL, {"amount": "$1.50", "merchant": "Cafe", **body})
+
+    def test_the_email_registered_it_first(self):
+        schema = BankEmailSchema.objects.create(bank_name="Banco X", sender_pattern="x")
+        txn = Transaction.objects.create(
+            type="expense", wallet=self.wallet, amount="1.50", date=timezone.localdate(),
+            source=Transaction.SOURCE_EMAIL_IMPORT, category=self.restaurants,
+        )
+        EmailImportLog.objects.create(
+            workspace=self.workspace, wallet=self.wallet, bank_schema=schema, status="confirmed",
+            extracted_amount="1.50", auto_registered=True, resulting_transaction=txn,
+        )
+        resp = self._add()
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertEqual(Transaction.objects.count(), 1)
+        # Otro café igual ya no es ése.
+        self.assertEqual(self._add().data["reason"], "duplicate")
 
     def _as_user(self):
         self.client.credentials()

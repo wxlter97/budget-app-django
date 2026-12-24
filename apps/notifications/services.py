@@ -14,6 +14,7 @@ from decimal import Decimal
 from urllib import request as urllib_request
 
 from django.conf import settings
+from django.db import transaction as db_transaction
 from django.db.models import Q
 from django.utils import timezone
 
@@ -190,6 +191,20 @@ def notify_user(
         data=data or {},
         related_object_id=str(related_object_id) if related_object_id else "",
     )
+
+
+def push_later(user, *, workspace, title, body, data):
+    """Manda el push cuando la transacción de la base ya se guardó: quien lo toque tiene
+    que encontrar lo que anuncia, y un servicio de push lento no la deja abierta."""
+    from apps.billing.services import has_feature_for_workspace
+
+    if not has_feature_for_workspace(workspace, "notifications"):
+        return
+    devices = _devices_for(user)
+    if devices:
+        db_transaction.on_commit(
+            lambda: send_push(devices, title=title, body=body, data=data), robust=True
+        )
 
 
 def resolve_notifications(kind, related_object_id, *, users=None):

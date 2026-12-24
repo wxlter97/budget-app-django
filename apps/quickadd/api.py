@@ -16,6 +16,7 @@ from apps.common.api import HasWorkspaceMembership
 from apps.transactions.models import Category, Transaction
 from apps.email_import.models import EmailImportLog
 from apps.email_import.services import (
+    claim_auto_registered,
     notify_pending_import,
     register_import,
     resolve_pending_notification,
@@ -200,7 +201,7 @@ class QuickAddSerializer(serializers.Serializer):
 class QuickAddResultSerializer(serializers.Serializer):
     transaction_id = serializers.UUIDField()
     category = serializers.CharField()
-    category_id = serializers.UUIDField()
+    category_id = serializers.UUIDField(allow_null=True)
     category_guessed = serializers.BooleanField()
     amount = serializers.DecimalField(max_digits=14, decimal_places=2)
     wallet = serializers.CharField()
@@ -212,12 +213,16 @@ def _registered(token, txn, status):
     return Response(
         {
             "transaction_id": txn.id,
-            "category": txn.category.name if txn.category else "",
+            # En una transferencia, a dónde fue: el aviso del iPhone dice «$12 en …».
+            "category": (txn.to_wallet or txn.category).name,
             "category_id": txn.category_id,
             "category_guessed": txn.category_guessed,
             "amount": txn.amount,
             "wallet": txn.wallet.name,
-            "options": _category_options(token, txn_type=txn.type, exclude=txn.category_id),
+            "options": (
+                [] if txn.to_wallet
+                else _category_options(token, txn_type=txn.type, exclude=txn.category_id)
+            ),
         },
         status=status,
     )
@@ -295,11 +300,14 @@ class QuickAddView(APIView):
 
         requested = data.get("category") or AUTO_CATEGORY
         guessed = False
+        to_wallet = None
         if requested == AUTO_CATEGORY:
             suggestion = suggest_category(
-                workspace=workspace, txn_type=txn_type, merchant=data["merchant"]
+                workspace=workspace, txn_type=txn_type, merchant=data["merchant"],
+                user=token.user, wallet=wallet,
+                amount=data["amount"] if data["currency"] in ("", wallet.currency) else None,
             )
-            category = suggestion.category
+            category, to_wallet = suggestion.category, suggestion.to_wallet
             guessed = not suggestion.is_clear
             # Un aviso con monto puede no ser una compra (un abono, una promoción):
             # sólo se registra solo si el comercio ya es conocido.
@@ -328,6 +336,9 @@ class QuickAddView(APIView):
 
         duplicate = find_possible_duplicates(wallet=wallet, amount=data["amount"], date=date).first()
         if duplicate is not None and is_expense:
+            claimed = claim_auto_registered(wallet=wallet, amount=data["amount"])
+            if claimed is not None:
+                return _registered(token, claimed, status=200)
             # Dos cafés iguales son dos gastos: que lo decida quien pagó.
             return self._leave_pending(token, data, date, "duplicate")
         if duplicate is not None:
@@ -340,13 +351,14 @@ class QuickAddView(APIView):
                 status=409,
             )
 
-        if category is None:
+        if category is None and to_wallet is None:
             return self._leave_pending(token, data, date, "category")
 
         txn = Transaction.objects.create(
             **({"id": client_id} if client_id else {}),
-            type=txn_type,
+            type=Transaction.TYPE_TRANSFER if to_wallet else txn_type,
             wallet=wallet,
+            to_wallet=to_wallet,
             category=category,
             amount=data["amount"],
             currency=wallet.currency,

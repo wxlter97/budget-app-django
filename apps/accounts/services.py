@@ -19,7 +19,7 @@ from datetime import timedelta
 from decimal import ROUND_HALF_UP, ROUND_UP, Decimal
 
 from dateutil.relativedelta import relativedelta
-from django.db.models import Case, DecimalField, F, Q, Sum, When
+from django.db.models import Case, Count, DecimalField, F, Q, Sum, When
 from django.db.models.functions import TruncMonth
 from django.utils import timezone
 
@@ -962,6 +962,41 @@ def wallet_period_summary(wallet, start, end):
             "inflows": prev_in,
             "outflows": prev_out,
         },
+    }
+
+
+def wallet_card_spending(wallet, start, end):
+    """Cuánto salió de ``wallet`` con cada uno de sus plásticos entre ``start`` y ``end``
+    (inclusive). Con cuál se pagó sólo lo dicen los correos del banco: el resto de lo que
+    salió va en ``unknown``."""
+    from apps.transactions.models import Transaction
+
+    rows = (
+        Transaction.objects.filter(wallet=wallet, date__gte=start, date__lte=end)
+        .exclude(type=Transaction.TYPE_INCOME)
+        .order_by()
+        .values("import_log__extracted_last4")
+        .annotate(total=Sum("amount"), count=Count("id"))
+    )
+    spent = {}
+    for row in rows:
+        total, count = spent.get(row["import_log__extracted_last4"] or "", (Decimal("0"), 0))
+        spent[row["import_log__extracted_last4"] or ""] = (total + row["total"], count + row["count"])
+    labels = {c.last4: c.label for c in wallet.extra_cards.all()}
+    known = [wallet.card_last4, *labels] if wallet.card_last4 else list(labels)
+    known += [last4 for last4 in spent if last4 and last4 not in known]
+    unknown_total, unknown_count = spent.get("", (Decimal("0"), 0))
+    return {
+        "cards": [
+            {
+                "last4": last4,
+                "label": labels.get(last4, ""),
+                "total": spent.get(last4, (Decimal("0"), 0))[0],
+                "count": spent.get(last4, (Decimal("0"), 0))[1],
+            }
+            for last4 in known
+        ],
+        "unknown": {"total": unknown_total, "count": unknown_count},
     }
 
 

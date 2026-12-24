@@ -3,7 +3,7 @@ import hmac
 
 from django.conf import settings
 from django.db import transaction as db_transaction
-from drf_spectacular.utils import extend_schema
+from drf_spectacular.utils import extend_schema, extend_schema_field
 from rest_framework import mixins, serializers, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
@@ -14,8 +14,10 @@ from rest_framework.views import APIView
 
 from apps.accounts.models import Wallet
 from apps.common.api import HasWorkspaceMembership
+from apps.transactions.api import TransactionSerializer
 from apps.transactions.models import Category, Transaction
 from apps.transactions.services import (
+    can_use_wallet,
     find_possible_duplicates,
     merchant_key,
     merchant_rules,
@@ -73,11 +75,24 @@ class BankEmailSchemaViewSet(viewsets.ModelViewSet):
 # ---------------------------------------------------------------------------
 # EmailImportLog  (por workspace; flujo de confirmación manual)
 # ---------------------------------------------------------------------------
+def _wallet_amount(log):
+    """El monto del correo, si está en la moneda de la cartera."""
+    return None if log.is_other_currency else log.extracted_amount
+
+
+class SuggestedTransferSerializer(serializers.Serializer):
+    to_wallet = serializers.UUIDField()
+    to_wallet_name = serializers.CharField()
+    category = serializers.UUIDField(allow_null=True)
+    category_name = serializers.CharField(allow_null=True)
+
+
 class EmailImportLogSerializer(serializers.ModelSerializer):
     bank_name = serializers.CharField(source="bank_schema.bank_name", read_only=True, default=None)
     suggested_category = serializers.SerializerMethodField()
     suggested_category_name = serializers.SerializerMethodField()
     suggested_by = serializers.SerializerMethodField()
+    suggested_transfer = serializers.SerializerMethodField()
     needs_review = serializers.SerializerMethodField()
 
     class Meta:
@@ -85,8 +100,10 @@ class EmailImportLogSerializer(serializers.ModelSerializer):
         fields = (
             "id", "status", "bank_schema", "bank_name", "wallet",
             "raw_email_subject", "extracted_amount", "extracted_currency", "extracted_merchant",
-            "extracted_date", "resulting_transaction", "error_message",
-            "suggested_category", "suggested_category_name", "suggested_by", "needs_review",
+            "extracted_date", "extracted_last4", "resulting_transaction", "auto_registered",
+            "error_message",
+            "suggested_category", "suggested_category_name", "suggested_by",
+            "suggested_transfer", "needs_review",
             "created_at",
         )
         read_only_fields = fields
@@ -102,16 +119,38 @@ class EmailImportLogSerializer(serializers.ModelSerializer):
                 txn_type=Transaction.TYPE_EXPENSE,
                 merchant=log.extracted_merchant,
                 rules=self.context["merchant_rules"],
+                user=self.context["request"].user,
+                wallet=log.wallet,
+                card_last4=log.extracted_last4,
+                amount=_wallet_amount(log),
             )
         return log._suggestion
 
+    def _expense_category(self, log):
+        # La de una transferencia va en `suggested_transfer`: acá, una app que no lo
+        # conoce la registraría como gasto.
+        guess = self._suggestion(log)
+        return None if guess.to_wallet else guess.category
+
     def get_suggested_category(self, log) -> str | None:
-        guess = self._suggestion(log).category
+        guess = self._expense_category(log)
         return str(guess.id) if guess else None
 
     def get_suggested_category_name(self, log) -> str | None:
-        guess = self._suggestion(log).category
+        guess = self._expense_category(log)
         return guess.name if guess else None
+
+    @extend_schema_field(SuggestedTransferSerializer(allow_null=True))
+    def get_suggested_transfer(self, log):
+        guess = self._suggestion(log)
+        if guess.to_wallet is None:
+            return None
+        return {
+            "to_wallet": str(guess.to_wallet.id),
+            "to_wallet_name": guess.to_wallet.name,
+            "category": str(guess.category.id) if guess.category else None,
+            "category_name": guess.category.name if guess.category else None,
+        }
 
     def get_suggested_by(self, log) -> str | None:
         return self._suggestion(log).source
@@ -124,7 +163,7 @@ class EmailImportLogSerializer(serializers.ModelSerializer):
             return None
         if log.extracted_amount is None or log.extracted_date is None:
             return "data"
-        if not _can_use_wallet(log.wallet, self.context["request"].user):
+        if not can_use_wallet(log.wallet, self.context["request"].user):
             return "wallet"
         if log.is_other_currency:
             return "currency"
@@ -137,50 +176,75 @@ class EmailImportLogSerializer(serializers.ModelSerializer):
         return None
 
 
-def _can_use_wallet(wallet, user):
-    return wallet is not None and not wallet.is_deleted and (
-        wallet.visibility == Wallet.VISIBILITY_SHARED or wallet.owner_id == user.id
-    )
-
-
-class ConfirmImportSerializer(serializers.Serializer):
+class ConfirmImportSerializer(TransactionSerializer):
     """
-    Datos para materializar la Transaction. Los que no se envían se toman de
-    los valores extraídos del correo (``category`` no se extrae: es obligatoria).
+    Lo mismo que registrar una transacción a mano (transferencia, etiquetas, etc.),
+    más lo propio de confirmar. Lo que no se envía se toma del correo, y el destino, de
+    lo que se sugiere para el comercio (ver ``confirm``).
     """
 
-    wallet = serializers.PrimaryKeyRelatedField(
-        queryset=Wallet.objects.none(), required=False
-    )
-    # Opcional: si no viene, `confirm()` intenta adivinarla por el comercio
-    # (ver `suggested_category` en el log) antes de pedirla.
-    category = serializers.PrimaryKeyRelatedField(
-        queryset=Category.objects.none(), required=False, allow_null=True
-    )
-    amount = serializers.DecimalField(max_digits=14, decimal_places=2, required=False)
-    date = serializers.DateField(required=False)
-    description = serializers.CharField(max_length=255, required=False, allow_blank=True)
     # Registrarla aunque ya haya una igual (quien confirma dice que es otra compra).
-    allow_duplicate = serializers.BooleanField(required=False, default=False)
-    # Crea (o cambia) la regla "este comercio siempre va a `category`".
-    rule_merchant = serializers.CharField(max_length=100, required=False, allow_blank=True)
+    allow_duplicate = serializers.BooleanField(write_only=True, required=False, default=False)
+    # Crea (o cambia) la regla "este comercio siempre va a" esta categoría o cartera.
+    rule_merchant = serializers.CharField(
+        max_length=100, write_only=True, required=False, allow_blank=True
+    )
+    # La regla vale sólo para pagos de este mismo monto, o con esta misma cartera.
+    rule_same_amount = serializers.BooleanField(write_only=True, required=False, default=False)
+    rule_same_wallet = serializers.BooleanField(write_only=True, required=False, default=False)
+    # O sólo con el mismo plástico. Con esto `rule_merchant` puede ir vacío: cualquier comercio.
+    rule_same_card = serializers.BooleanField(write_only=True, required=False, default=False)
+    # Los siguientes correos con esta regla se registran sin confirmar.
+    rule_auto_confirm = serializers.BooleanField(write_only=True, required=False, default=False)
+
+    class Meta(TransactionSerializer.Meta):
+        fields = (
+            *TransactionSerializer.Meta.fields, "allow_duplicate", "rule_merchant",
+            "rule_same_amount", "rule_same_wallet", "rule_same_card",
+            "rule_auto_confirm",
+        )
+        extra_kwargs = {
+            "wallet": {"required": False},
+            "amount": {"required": False},
+            "date": {"required": False},
+        }
 
     def validate_rule_merchant(self, value):
         if value and len(merchant_key(value)) < 2:
             raise serializers.ValidationError("Escribe al menos dos letras o números.")
         return value
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        workspace = self.context["workspace"]
-        self.fields["wallet"].queryset = Wallet.objects.filter(workspace=workspace)
-        self.fields["category"].queryset = Category.objects.filter(workspace=workspace)
+    def create(self, validated_data):
+        for name in (
+            "allow_duplicate", "rule_merchant", "rule_same_amount", "rule_same_wallet",
+            "rule_same_card", "rule_auto_confirm",
+        ):
+            validated_data.pop(name, None)
+        return super().create(validated_data)
 
 
 class ConfirmManyItemSerializer(serializers.Serializer):
     id = serializers.UUIDField()
-    # La que el usuario vio en pantalla: es la que se guarda, aunque la sugerencia cambie.
-    category = serializers.PrimaryKeyRelatedField(queryset=Category.objects.none())
+    # Lo que el usuario vio en pantalla: es lo que se guarda, aunque la sugerencia cambie.
+    category = serializers.PrimaryKeyRelatedField(
+        queryset=Category.objects.none(), required=False, allow_null=True
+    )
+    to_wallet = serializers.PrimaryKeyRelatedField(
+        queryset=Wallet.objects.none(), required=False, allow_null=True
+    )
+
+    def validate_to_wallet(self, value):
+        if value is not None and not can_use_wallet(value, self.context["request"].user):
+            raise serializers.ValidationError("No podés usar una cartera privada ajena.")
+        return value
+
+    def validate(self, attrs):
+        category = attrs.setdefault("category", None)
+        if attrs.setdefault("to_wallet", None) is None and (
+            category is None or category.type != Transaction.TYPE_EXPENSE
+        ):
+            raise serializers.ValidationError({"category": "Elegí una categoría de gasto."})
+        return attrs
 
 
 class ConfirmManySerializer(serializers.Serializer):
@@ -188,9 +252,9 @@ class ConfirmManySerializer(serializers.Serializer):
 
     def validate_items(self, value):
         items = ConfirmManyItemSerializer(data=value, many=True, context=self.context)
-        items.child.fields["category"].queryset = Category.objects.filter(
-            workspace=self.context["workspace"], type=Transaction.TYPE_EXPENSE
-        )
+        workspace = self.context["workspace"]
+        items.child.fields["category"].queryset = Category.objects.filter(workspace=workspace)
+        items.child.fields["to_wallet"].queryset = Wallet.objects.filter(workspace=workspace)
         items.is_valid(raise_exception=True)
         return items.validated_data
 
@@ -243,6 +307,35 @@ class EmailImportLogViewSet(
             qs = qs.filter(status=status_param)
         return qs
 
+    def _context(self):
+        return {**self.get_serializer_context(), "workspace": self.request.workspace}
+
+    def _fill_from_suggestion(self, log, payload):
+        """Lo que se sugiere para el comercio, o un 400 con las categorías para elegir."""
+        guess = suggest_category(
+            workspace=self.request.workspace,
+            txn_type=Transaction.TYPE_EXPENSE,
+            merchant=log.extracted_merchant,
+            user=self.request.user,
+            wallet=log.wallet,
+            card_last4=log.extracted_last4,
+            amount=_wallet_amount(log),
+        )
+        if guess.to_wallet is None and guess.category is None:
+            options = Category.objects.filter(
+                workspace=self.request.workspace, type=Transaction.TYPE_EXPENSE, parent__isnull=False
+            ).values("id", "name")
+            raise ValidationError({
+                "category": "No pude adivinar la categoría — elegí una.",
+                "categories": list(options),
+            })
+        if guess.category is not None:
+            payload["category"] = guess.category.id
+        if guess.to_wallet is not None:
+            payload["type"] = Transaction.TYPE_TRANSFER
+            payload["to_wallet"] = guess.to_wallet.id
+
+    @extend_schema(request=ConfirmImportSerializer, responses=EmailImportLogSerializer)
     @action(detail=True, methods=["post"])
     def confirm(self, request, pk=None):
         log = self.get_object()
@@ -250,43 +343,30 @@ class EmailImportLogViewSet(
         if log.status != EmailImportLog.STATUS_PENDING:
             raise ValidationError(f"El registro no está pendiente (status={log.status}).")
 
-        serializer = ConfirmImportSerializer(
-            data=request.data, context={"workspace": request.workspace}
-        )
+        payload = request.data.copy()
+        for name, value in (
+            ("wallet", log.wallet_id), ("amount", log.extracted_amount), ("date", log.extracted_date)
+        ):
+            if payload.get(name) in (None, ""):
+                if value is None:
+                    raise ValidationError({name: "Requerido (no vino en el correo)."})
+                payload[name] = value
+        if not payload.get("description"):
+            payload["description"] = log.extracted_merchant
+
+        is_transfer = payload.get("type") == Transaction.TYPE_TRANSFER
+        if not payload.get("category") and not is_transfer:
+            self._fill_from_suggestion(log, payload)
+
+        serializer = ConfirmImportSerializer(data=payload, context=self._context())
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
+        wallet, amount, date = data["wallet"], data["amount"], data["date"]
 
-        wallet = data.get("wallet") or log.wallet
-        amount = data.get("amount", log.extracted_amount)
-        date = data.get("date", log.extracted_date)
-        description = data.get("description") or log.extracted_merchant
-        category = data.get("category") or suggest_category(
-            workspace=request.workspace,
-            txn_type=Transaction.TYPE_EXPENSE,
-            merchant=log.extracted_merchant,
-        ).category
-
-        if wallet and log.extracted_currency not in ("", wallet.currency) and "amount" not in data:
+        if log.extracted_currency not in ("", wallet.currency) and not request.data.get("amount"):
             raise ValidationError(
                 {"amount": f"El pago fue en {log.extracted_currency}: poné el monto en {wallet.currency}."}
             )
-
-        missing = [
-            name for name, value in (("wallet", wallet), ("amount", amount), ("date", date))
-            if value is None
-        ]
-        if missing:
-            raise ValidationError(
-                {m: "Requerido (no vino en el correo)." for m in missing}
-            )
-        if category is None:
-            options = Category.objects.filter(
-                workspace=request.workspace, type=Transaction.TYPE_EXPENSE, parent__isnull=False
-            ).values("id", "name")
-            raise ValidationError({
-                "category": "No pude adivinar la categoría — elegí una.",
-                "categories": list(options),
-            })
 
         duplicate = find_possible_duplicates(wallet=wallet, amount=amount, date=date).first()
         if duplicate is not None and not data["allow_duplicate"]:
@@ -299,13 +379,27 @@ class EmailImportLogViewSet(
                 status=409,
             )
 
+        rule_merchant = data.get("rule_merchant") or ""
+        same_card = data["rule_same_card"]
+        if same_card and not log.extracted_last4:
+            raise ValidationError({"rule_merchant": "El correo no dice con qué tarjeta se pagó."})
         with db_transaction.atomic():
-            services.register_import(
-                log, request.user, wallet=wallet, category=category, amount=amount,
-                date=date, description=description,
-            )
-            if data.get("rule_merchant"):
-                set_merchant_rule(request.workspace, data["rule_merchant"], category)
+            # Bloqueada: un doble toque no puede crear la compra dos veces.
+            if not EmailImportLog.objects.select_for_update().filter(
+                pk=log.pk, status=EmailImportLog.STATUS_PENDING
+            ).exists():
+                raise ValidationError("El registro ya no está pendiente.")
+            txn = serializer.save(source=services.import_source(log))
+            services.link_import(log, txn)
+            if rule_merchant or same_card:
+                set_merchant_rule(
+                    request.workspace, rule_merchant, txn.category, to_wallet=txn.to_wallet,
+                    wallet=txn.wallet if data["rule_same_wallet"] or same_card else None,
+                    card_last4=log.extracted_last4 if same_card else "",
+                    auto_by=request.user if data["rule_auto_confirm"] else None,
+                    # El del correo y no el corregido: es con el que se compara el siguiente.
+                    amount=(_wallet_amount(log) or txn.amount) if data["rule_same_amount"] else None,
+                )
 
         services.resolve_pending_notification(log)
         return Response(self.get_serializer(log).data)
@@ -317,7 +411,7 @@ class EmailImportLogViewSet(
         Lo que ya no se puede (otra persona la confirmó, apareció un duplicado, o dos
         del mismo envío son iguales) se devuelve en `skipped`, sin frenar al resto."""
         serializer = ConfirmManySerializer(
-            data=request.data, context={"workspace": request.workspace}
+            data=request.data, context={"workspace": request.workspace, "request": request}
         )
         serializer.is_valid(raise_exception=True)
 
@@ -344,8 +438,9 @@ class EmailImportLogViewSet(
                     log is not None
                     and log.extracted_amount is not None
                     and log.extracted_date is not None
-                    and _can_use_wallet(log.wallet, request.user)
+                    and can_use_wallet(log.wallet, request.user)
                     and not log.is_other_currency
+                    and item["to_wallet"] != log.wallet
                     and not find_possible_duplicates(
                         wallet=log.wallet, amount=log.extracted_amount, date=log.extracted_date
                     ).exists()
@@ -353,6 +448,7 @@ class EmailImportLogViewSet(
                 if ok:
                     services.register_import(
                         log, request.user, wallet=log.wallet, category=item["category"],
+                        to_wallet=item["to_wallet"],
                         amount=log.extracted_amount, date=log.extracted_date,
                         description=log.extracted_merchant,
                     )
@@ -360,6 +456,15 @@ class EmailImportLogViewSet(
             if ok:
                 services.resolve_pending_notification(log)
         return Response({"confirmed": confirmed, "skipped": skipped})
+
+    @extend_schema(request=None, responses=EmailImportLogSerializer)
+    @action(detail=True, methods=["post"])
+    def undo(self, request, pk=None):
+        """Deshace lo que una regla registró sola: borra el movimiento y lo deja por revisar."""
+        log = self.get_object()
+        if not services.undo_auto_register(log):
+            raise ValidationError("Ese movimiento ya se borró o se cambió: no se puede deshacer.")
+        return Response(self.get_serializer(self.get_object()).data)
 
     @action(detail=True, methods=["post"])
     def reject(self, request, pk=None):

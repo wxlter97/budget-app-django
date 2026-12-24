@@ -78,7 +78,10 @@ Bajo `/api/v1/` (router) y uno suelto en `config/urls.py`.
    más queda ambigua y se deja sin asignar (el usuario la elige al
    confirmar).
 7. Se crea el `EmailImportLog` en `pending` y se notifica a todos los
-   miembros del workspace (no hay dueño único del log).
+   miembros del workspace (no hay dueño único del log): en el centro de
+   notificaciones y por push (`push_later`, que espera al commit; se apaga con
+   `NotificationPreference.push_imports`). Lo que deja el Atajo no lleva push:
+   el iPhone ya avisa al pagar.
 8. **Nunca se crea una `Transaction` en este paso** — sólo ocurre al llamar
    `confirm()`, que además exige la función Pro `import_email` y el
    `ModuleFlag` `email_import` activo (interruptor de emergencia aparte del
@@ -116,6 +119,21 @@ mano). La categoría, si no se manda explícita, se adivina por comercio
 (`guess_category_by_merchant`, aprendiendo de cómo se categorizó ese mismo
 comercio antes); si no se puede adivinar, responde 400 con la lista de
 categorías del workspace para que el cliente pregunte y reintente.
+
+**Transferencias**: `ConfirmImportSerializer` hereda de `TransactionSerializer`,
+así que confirmar acepta lo mismo que registrar a mano. Una regla por comercio
+con `to_wallet` sugiere una transferencia: viaja en `suggested_transfer`, con
+`suggested_category` en `null`, para que una versión vieja de la app no la
+registre como gasto. Una regla puede limitarse a un monto exacto (`amount`) o a
+una cartera de origen (`wallet`), y dentro de ella a un plástico (`card_last4`, que
+se compara con `extracted_last4`); con plástico, el comercio puede ir vacío. Entre
+varias que calzan gana la más específica (`merchant_rules`).
+
+Con `auto_confirm`, el correo se registra sin confirmar (`auto_register`), a nombre
+de quien lo activó. Sólo si no hay dudas: si parece repetido, vino en otra moneda o
+falta un dato, queda por revisar. `POST email-import-logs/{id}/undo/` borra el movimiento
+y deja la importación por revisar. Si el correo le gana al Atajo del iPhone, el Atajo
+toma ese movimiento como suyo (`claim_auto_registered`).
 
 **Formatos de campo aceptados en el webhook**: además de `to`/`from`/
 `subject`/`text`, se aceptan los nombres de Mailgun (`recipient`, `sender`,

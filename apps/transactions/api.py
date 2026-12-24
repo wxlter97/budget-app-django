@@ -247,12 +247,35 @@ class TagSerializer(serializers.ModelSerializer):
 
 
 class MerchantRuleSerializer(serializers.ModelSerializer):
-    category = serializers.PrimaryKeyRelatedField(queryset=Category.objects.none())
-    category_name = serializers.CharField(source="category.name", read_only=True)
+    category = serializers.PrimaryKeyRelatedField(
+        queryset=Category.objects.none(), required=False, allow_null=True
+    )
+    category_name = serializers.CharField(source="category.name", read_only=True, default=None)
+    # Con cartera, el pago se registra como transferencia hacia ella.
+    to_wallet = serializers.PrimaryKeyRelatedField(
+        queryset=Wallet.objects.none(), required=False, allow_null=True
+    )
+    to_wallet_name = serializers.CharField(source="to_wallet.name", read_only=True, default=None)
+    # Condiciones: sólo los pagos con esta cartera, o de este monto exacto.
+    wallet = serializers.PrimaryKeyRelatedField(
+        queryset=Wallet.objects.none(), required=False, allow_null=True
+    )
+    wallet_name = serializers.CharField(source="wallet.name", read_only=True, default=None)
+    # Sólo uno de los plásticos de `wallet`. Con él, `merchant` puede ir vacío (cualquiera).
+    card_last4 = serializers.RegexField(
+        r"^\d{4}$", required=False, allow_blank=True,
+        error_messages={"invalid": "Deben ser 4 dígitos."},
+    )
+    # Los correos con esta regla se registran sin confirmar, a nombre de quien lo activó.
+    auto_confirm = serializers.BooleanField(required=False)
 
     class Meta:
         model = MerchantRule
-        fields = ("id", "merchant", "category", "category_name", "created_at")
+        fields = (
+            "id", "merchant", "category", "category_name", "to_wallet", "to_wallet_name",
+            "wallet", "wallet_name", "card_last4", "amount", "auto_confirm",
+            "created_at",
+        )
         read_only_fields = ("id", "created_at")
 
     def __init__(self, *args, **kwargs):
@@ -261,34 +284,78 @@ class MerchantRuleSerializer(serializers.ModelSerializer):
             self.fields["category"].queryset = Category.objects.filter(
                 workspace=self.context["workspace"]
             )
+            for name in ("to_wallet", "wallet"):
+                self.fields[name].queryset = Wallet.objects.filter(
+                    workspace=self.context["workspace"]
+                )
 
     def validate_merchant(self, value):
         value = value.strip()
-        key = services.merchant_key(value)
         # Con una sola letra calzaría medio historial.
-        if len(key) < 2:
+        if value and len(services.merchant_key(value)) < 2:
             raise serializers.ValidationError("Escribe al menos dos letras o números.")
-        qs = MerchantRule.objects.filter(
-            workspace=self.context["workspace"], key=key, category__is_deleted=False
-        )
-        if self.instance is not None:
-            qs = qs.exclude(pk=self.instance.pk)
-        if qs.exists():
-            raise serializers.ValidationError("Ya tenés una regla para ese comercio.")
         return value
 
+    def validate_amount(self, value):
+        if value is not None and value <= 0:
+            raise serializers.ValidationError("Tiene que ser mayor que 0.")
+        return value
+
+    def validate_wallet(self, value):
+        return self._check_wallet(value, "wallet")
+
     def validate_category(self, value):
-        if value.subcategories.filter(is_deleted=False).exists():
+        if value is not None and value.subcategories.filter(is_deleted=False).exists():
             raise serializers.ValidationError("Elige una subcategoría, no un grupo.")
         return value
 
+    def validate_to_wallet(self, value):
+        return self._check_wallet(value, "to_wallet")
+
+    def _check_wallet(self, value, field):
+        if value is not None:
+            if not services.can_use_wallet(value, self.context["request"].user):
+                raise serializers.ValidationError("No podés usar una cartera privada ajena.")
+            _reject_if_group_wallet(value, field)
+        return value
+
+    def validate(self, attrs):
+        def value(name):
+            return attrs.get(name, getattr(self.instance, name, None))
+
+        if value("category") is None and value("to_wallet") is None:
+            raise serializers.ValidationError({"category": "Elegí una categoría."})
+        if value("wallet") is not None and value("wallet") == value("to_wallet"):
+            raise serializers.ValidationError(
+                {"to_wallet": "La cartera destino debe ser distinta de la origen."}
+            )
+        card_last4 = value("card_last4") or ""
+        if card_last4 and value("wallet") is None:
+            raise serializers.ValidationError({"wallet": "Elegí la cartera de esa tarjeta."})
+        if not value("merchant") and not card_last4:
+            raise serializers.ValidationError(
+                {"merchant": "Escribí el comercio, o elegí una tarjeta."}
+            )
+        self._same = MerchantRule.objects.filter(
+            workspace=self.context["workspace"], key=services.merchant_key(value("merchant")),
+            wallet=value("wallet"), card_last4=card_last4, amount=value("amount"),
+        ).exclude(pk=getattr(self.instance, "pk", None))
+        if services.live_merchant_rules().filter(pk__in=self._same.values("pk")).exists():
+            raise serializers.ValidationError(
+                {"merchant": "Ya tenés una regla igual para ese comercio."}
+            )
+        return attrs
+
     def save(self, **kwargs):
-        # Una regla cuya categoría se eliminó no se ve, pero ocupa el comercio.
-        if merchant := self.validated_data.get("merchant"):
-            MerchantRule.objects.filter(
-                workspace=self.context["workspace"], key=services.merchant_key(merchant),
-                category__is_deleted=True,
-            ).update(is_deleted=True)
+        # Las que quedan con las mismas condiciones apuntan a algo eliminado: no se ven,
+        # pero ocupan el lugar.
+        self._same.update(is_deleted=True)
+        auto = self.validated_data.pop("auto_confirm", None)
+        # Editar otra cosa no cambia a nombre de quién se registra.
+        if auto is False:
+            kwargs["auto_by"] = None
+        elif auto and getattr(self.instance, "auto_by_id", None) is None:
+            kwargs["auto_by"] = self.context["request"].user
         return super().save(**kwargs)
 
     def create(self, validated_data):
@@ -297,11 +364,19 @@ class MerchantRuleSerializer(serializers.ModelSerializer):
 
 
 class MerchantRuleViewSet(WorkspaceScopedViewSet):
-    """Qué categoría lleva cada comercio. Se aplican al sugerir categoría; no tocan
-    las transacciones ya registradas."""
+    """Qué categoría lleva cada comercio, o a qué cartera se transfiere. Se aplican al
+    sugerir; no tocan las transacciones ya registradas."""
 
     serializer_class = MerchantRuleSerializer
-    queryset = MerchantRule.objects.filter(category__is_deleted=False).select_related("category")
+    queryset = MerchantRule.objects.all()
+
+    def get_queryset(self):
+        usable = _visible_wallets(self.request.workspace, self.request.user)
+        return services.live_merchant_rules().filter(
+            Q(to_wallet__isnull=True) | Q(to_wallet__in=usable),
+            Q(wallet__isnull=True) | Q(wallet__in=usable),
+            workspace=self.request.workspace,
+        )
 
 
 class TagSummarySerializer(serializers.Serializer):

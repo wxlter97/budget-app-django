@@ -169,11 +169,11 @@ def export_backup(workspace):
     reconstruir tal cual al restaurar, sin tener que re-mapear IDs.
     """
     from apps.accounts.models import Wallet
+    from apps.transactions.services import live_merchant_rules
     from apps.transactions.models import (
         Category,
         CategoryBudget,
         InstallmentPurchase,
-        MerchantRule,
         RecurringExpense,
         Tag,
         Transaction,
@@ -252,8 +252,17 @@ def export_backup(workspace):
         ],
         "tags": [{"id": str(t.id), "name": t.name} for t in tags],
         "merchant_rules": [
-            {"id": str(r.id), "merchant": r.merchant, "category": str(r.category_id)}
-            for r in MerchantRule.objects.filter(workspace=workspace, category__is_deleted=False)
+            {
+                "id": str(r.id),
+                "merchant": r.merchant,
+                "category": str(r.category_id) if r.category_id else None,
+                "to_wallet": str(r.to_wallet_id) if r.to_wallet_id else None,
+                "wallet": str(r.wallet_id) if r.wallet_id else None,
+                "card_last4": r.card_last4,
+                "auto_confirm": r.auto_confirm,
+                "amount": _dec(r.amount),
+            }
+            for r in live_merchant_rules().filter(workspace=workspace)
         ],
         "category_budgets": [
             {
@@ -394,7 +403,12 @@ def _check_required_fields(data):
     require(data.get("wallets", []), "wallets", ["id", "name"])
     require(data.get("categories", []), "categories", ["id", "name", "type"])
     require(data.get("tags", []), "tags", ["id", "name"])
-    require(data.get("merchant_rules", []), "merchant_rules", ["id", "merchant", "category"])
+    require(data.get("merchant_rules", []), "merchant_rules", ["id", "merchant"])
+    problems += [
+        f"merchant_rules[{i}] (id={row.get('id')!r}): falta ['category' o 'to_wallet']"
+        for i, row in enumerate(data.get("merchant_rules", []))
+        if not (row.get("category") or row.get("to_wallet"))
+    ]
     require(
         data.get("category_budgets", []),
         "category_budgets",
@@ -593,7 +607,10 @@ def import_backup(workspace, data, requesting_user):
                 MerchantRule(
                     id=row["id"], workspace=workspace, merchant=row["merchant"],
                     # `bulk_create` no pasa por `save()`, que es quien la calcula.
-                    key=merchant_key(row["merchant"]), category_id=row["category"],
+                    key=merchant_key(row["merchant"]), category_id=row.get("category"),
+                    to_wallet_id=row.get("to_wallet"), wallet_id=row.get("wallet"),
+                    card_last4=row.get("card_last4") or "", amount=row.get("amount"),
+                    auto_by=user if row.get("auto_confirm") else None,
                 )
                 for row in data.get("merchant_rules", [])
             ],

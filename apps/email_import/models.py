@@ -57,9 +57,13 @@ class EmailImportLog(BaseModel):
     extracted_currency = models.CharField(max_length=3, blank=True, default="")
     extracted_merchant = models.CharField(max_length=255, blank=True)
     extracted_date = models.DateField(null=True, blank=True)
+    # Con cuál de los plásticos de la cartera se pagó. Vacío si el correo no lo dice.
+    extracted_last4 = models.CharField(max_length=4, blank=True, default="")
     resulting_transaction = models.OneToOneField(
         Transaction, on_delete=models.SET_NULL, null=True, blank=True, related_name="import_log"
     )
+    # Se registró sola, por una regla con `auto_by`. Se puede deshacer.
+    auto_registered = models.BooleanField(default=False)
     error_message = models.CharField(max_length=500, blank=True)
 
     class Meta:

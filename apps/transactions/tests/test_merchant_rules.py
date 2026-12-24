@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 from django.contrib.auth import get_user_model
 from rest_framework.test import APITestCase
 
@@ -97,6 +99,124 @@ class MerchantRuleTests(APITestCase):
         set_merchant_rule(other, "Uber", self.category("T", None, other))
         self.assertEqual(self.client.get(URL).data["results"], [])
         self.assertEqual(self.suggest("UBER")[0], None)
+
+    def test_a_rule_can_transfer(self):
+        home = Wallet.objects.create(workspace=self.ws, name="Apartamento")
+        self.assertEqual(self.client.post(URL, {"merchant": "Anda"}).status_code, 400)
+        resp = self.client.post(URL, {"merchant": "Anda", "to_wallet": str(home.id)})
+        self.assertEqual(resp.status_code, 201, resp.data)
+        self.assertEqual((resp.data["category"], resp.data["to_wallet_name"]), (None, "Apartamento"))
+
+        def to_wallet(**kw):
+            return suggest_category(
+                workspace=self.ws, txn_type="expense", merchant="ANDA PAGO", **kw
+            ).to_wallet
+
+        self.assertEqual(to_wallet(user=self.user, wallet=self.wallet), home)
+        self.assertEqual(to_wallet(user=self.user), home)
+        # A la misma cartera del pago no se puede, y quien sólo crea gastos no la ve.
+        self.assertIsNone(to_wallet(user=self.user, wallet=home))
+        self.assertIsNone(to_wallet())
+
+        home.visibility, home.owner = "private", get_user_model().objects.create_user("beto")
+        home.save()
+        self.assertIsNone(to_wallet(user=self.user, wallet=self.wallet))
+        self.assertEqual(self.client.get(URL).data["results"], [])
+
+    def test_conditions_and_the_most_specific_wins(self):
+        card = Wallet.objects.create(workspace=self.ws, name="ePay")
+        home = Wallet.objects.create(workspace=self.ws, name="Apartamento")
+        for extra in (
+            {"category": self.food},
+            {"category": self.ride, "wallet": card},
+            {"to_wallet": home, "amount": "31.12"},
+            {"to_wallet": self.wallet, "amount": "31.12", "wallet": card},
+        ):
+            body = {k: str(getattr(v, "id", v)) for k, v in extra.items()}
+            resp = self.client.post(URL, {"merchant": "Anda", **body})
+            self.assertEqual(resp.status_code, 201, resp.data)
+            # Con las mismas condiciones, no.
+            self.assertEqual(self.client.post(URL, {"merchant": "ANDA", **body}).status_code, 400)
+
+        def target(wallet=None, amount=None):
+            s = suggest_category(
+                workspace=self.ws, txn_type="expense", merchant="ANDA PAGO", user=self.user,
+                wallet=wallet, amount=amount and Decimal(amount),
+            )
+            return s.to_wallet or s.category
+
+        self.assertEqual(target(), self.food)
+        self.assertEqual(target(self.wallet, "2.39"), self.food)
+        self.assertEqual(target(card, "2.39"), self.ride)
+        self.assertEqual(target(self.wallet, "31.12"), home)
+        self.assertEqual(target(card, "31.12"), self.wallet)
+
+        rules = {r["amount"]: r for r in self.client.get(URL).data["results"] if r["wallet"]}
+        self.assertEqual(rules["31.12"]["wallet_name"], "ePay")
+        # Quitarle la condición la volvería igual a otra.
+        url = f"{URL}{rules[None]['id']}/"
+        self.assertEqual(self.client.patch(url, {"wallet": None}, format="json").status_code, 400)
+        self.assertEqual(
+            self.client.patch(url, {"to_wallet": str(card.id)}, format="json").status_code, 400
+        )
+        import_backup(self.ws, export_backup(self.ws), self.user)
+        self.assertEqual(target(card, "31.12"), self.wallet)
+
+        card.soft_delete()
+        self.assertEqual(len(self.client.get(URL).data["results"]), 2)
+
+    def test_a_card_of_the_wallet_with_any_merchant(self):
+        uno = Wallet.objects.create(workspace=self.ws, name="UNO", card_last4="1111")
+        home = Wallet.objects.create(workspace=self.ws, name="Apartamento")
+        rule = {"category": str(self.food.id), "to_wallet": str(home.id)}
+        # Sin plástico el comercio es obligatorio, y el plástico pide su cartera.
+        for bad in (
+            {"merchant": ""},
+            {"merchant": "", "wallet": str(uno.id)},
+            {"merchant": "", "card_last4": "2222"},
+            {"merchant": "", "wallet": str(uno.id), "card_last4": "91"},
+        ):
+            self.assertEqual(self.client.post(URL, {**rule, **bad}).status_code, 400, bad)
+        resp = self.client.post(
+            URL, {**rule, "merchant": "", "wallet": str(uno.id), "card_last4": "2222"}
+        )
+        self.assertEqual(resp.status_code, 201, resp.data)
+        url = f"{URL}{resp.data['id']}/"
+        self.assertEqual(self.client.patch(url, {"card_last4": ""}, format="json").status_code, 400)
+        set_merchant_rule(self.ws, "Uber", self.ride)
+
+        def target(merchant, last4):
+            s = suggest_category(
+                workspace=self.ws, txn_type="expense", merchant=merchant, user=self.user,
+                wallet=uno, card_last4=last4,
+            )
+            return s.to_wallet or s.category
+
+        import_backup(self.ws, export_backup(self.ws), self.user)
+        self.assertEqual(target("PUMA 12", "2222"), home)
+        self.assertEqual(target("UBER", "2222"), home)
+        self.assertEqual(target("UBER", "1111"), self.ride)
+        self.assertIsNone(target("PUMA 12", "1111"))
+        self.assertIsNone(target("PUMA 12", ""))
+
+    def test_rule_of_a_deleted_or_grouped_wallet_does_not_block_the_merchant(self):
+        for spoil in ("group", "delete"):
+            home = Wallet.objects.create(workspace=self.ws, name="Apartamento")
+            set_merchant_rule(self.ws, "Anda", None, to_wallet=home)
+            if spoil == "group":
+                Wallet.objects.create(workspace=self.ws, name="Cuarto", parent=home)
+            else:
+                home.soft_delete()
+            self.assertEqual(self.client.get(URL).data["results"], [])
+            resp = self.client.post(URL, {"merchant": "anda", "category": str(self.food.id)})
+            self.assertEqual(resp.status_code, 201, resp.data)
+
+    def test_a_transfer_rule_survives_a_backup(self):
+        home = Wallet.objects.create(workspace=self.ws, name="Apartamento")
+        set_merchant_rule(self.ws, "Anda", None, to_wallet=home)
+        import_backup(self.ws, export_backup(self.ws), self.user)
+        rule = MerchantRule.objects.get(workspace=self.ws)
+        self.assertEqual((rule.category_id, rule.to_wallet_id), (None, home.id))
 
     def test_survives_a_backup(self):
         set_merchant_rule(self.ws, "Café", self.food)
