@@ -64,6 +64,9 @@ Bajo `/api/v1/` (router) y uno suelto en `config/urls.py`.
    case-insensitive) matchee el remitente (`_match_schema`). Un patrón mal
    escrito (regex inválida) se degrada a comparación de substring literal en
    vez de reventar.
+   Si el remitente no es de un banco, se busca el original en el encabezado
+   del reenvío (`From:`/`De:` en el cuerpo): así también entra un correo que
+   el usuario reenvía a mano, donde el remitente es él.
 5. Se corre el parser registrado para ese banco (`bank_parsers.registry`,
    `slugify(schema.bank_name)` como key). Sin schema, sin parser, o si el
    parser levanta `ParseError` (formato no reconocido) → log `failed` con el

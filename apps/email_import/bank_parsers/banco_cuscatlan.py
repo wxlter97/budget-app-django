@@ -30,7 +30,8 @@ _LINE = re.compile(
 
 @register("banco-cuscatlan")  # slugify("Banco Cuscatlán")
 def parse(subject: str, text: str, sender: str) -> ParsedEmail:
-    match = _LINE.search(text or "")
+    # Al reenviarlo a mano, el correo llega cortado en renglones.
+    match = _LINE.search(re.sub(r"\s+", " ", text or ""))
     if not match:
         raise ParseError("el cuerpo no coincide con el formato de compra de Banco Cuscatlán")
 

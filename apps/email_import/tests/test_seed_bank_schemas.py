@@ -7,9 +7,9 @@ from apps.email_import.models import BankEmailSchema
 
 
 class SeedBankSchemasTests(TestCase):
-    def test_creates_the_three_banks_with_a_registered_parser(self):
+    def test_creates_the_banks_with_a_registered_parser(self):
         call_command("seed_bank_schemas")
-        self.assertEqual(BankEmailSchema.objects.count(), 3)
+        self.assertEqual(BankEmailSchema.objects.count(), len(BANKS))
         for name in BANKS:
             schema = BankEmailSchema.objects.get(bank_name=name)
             self.assertTrue(schema.is_active)
@@ -33,7 +33,7 @@ class SeedBankSchemasTests(TestCase):
     def test_running_twice_does_not_duplicate(self):
         call_command("seed_bank_schemas")
         call_command("seed_bank_schemas")
-        self.assertEqual(BankEmailSchema.objects.count(), 3)
+        self.assertEqual(BankEmailSchema.objects.count(), len(BANKS))
 
     def test_a_hand_tuned_sender_pattern_is_not_overwritten_without_actualizar(self):
         call_command("seed_bank_schemas")
@@ -63,6 +63,7 @@ class SeedBankSchemasTests(TestCase):
         call_command("seed_bank_schemas")
         cases = {
             "Banco de América Central": "BAC Credomatic <info@baccredomatic.com>",
+            "Banco Agrícola": "<canalesdigitales@notificacionesbancoagricola.com>",
             "Banco Cuscatlán": "Banco Cuscatlán <notificaciones@bancocuscatlan.com>",
             "Siman": "SIMAN <no-reply@simaninternet.net>",
         }

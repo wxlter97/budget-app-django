@@ -100,6 +100,18 @@ def _match_schema(sender):
     return None
 
 
+# Encabezado que Gmail, Apple Mail y Outlook ponen arriba del correo original al
+# reenviarlo a mano ("From: Banco <avisos@banco.com>", con o sin negrita o ">").
+_FORWARDED_FROM_RE = re.compile(r"^[\s>*]*(?:From|De)\s*:[\s*]*(.+@.+)$", re.IGNORECASE | re.MULTILINE)
+
+
+def _forwarded_sender(text):
+    """El remitente original de un correo reenviado a mano, donde el ``From`` es el
+    del usuario. ``None`` si no parece un reenvío."""
+    match = _FORWARDED_FROM_RE.search(text or "")
+    return match.group(1).strip() if match else None
+
+
 def ingest_inbound_email(*, to, sender, subject="", text="", workspace=None):
     if workspace is None:
         workspace = resolve_workspace(to)
@@ -119,7 +131,7 @@ def ingest_inbound_email(*, to, sender, subject="", text="", workspace=None):
             **base,
         )
 
-    schema = _match_schema(sender)
+    schema = _match_schema(sender) or _match_schema(_forwarded_sender(text))
     if schema is None:
         return EmailImportLog.objects.create(
             status=EmailImportLog.STATUS_FAILED,

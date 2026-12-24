@@ -12,6 +12,7 @@ from rest_framework.test import APITestCase
 from apps.accounts.models import Wallet
 from apps.email_import.bank_parsers import ParsedEmail
 from apps.email_import.bank_parsers.bac_credomatic import parse as bac_parse
+from apps.email_import.bank_parsers.banco_agricola import parse as agricola_parse
 from apps.email_import.bank_parsers.banco_cuscatlan import parse as cuscatlan_parse
 from apps.email_import.bank_parsers.demo_bank import parse as demo_parse
 from apps.email_import.bank_parsers.nu_style import parse as nu_parse
@@ -113,6 +114,33 @@ class ParserUnitTests(TestCase):
         with self.assertRaises(ParseError):
             cuscatlan_parse("x", "nada que ver aquí", "notificaciones@bancocuscatlan.com")
 
+    def test_banco_agricola_parser(self):
+        body = (
+            "\t\n\n*Estimado(a) CLIENTE*\n\nPor este medio deseamos informarle que su tarjeta de\n"
+            "crédito 1234 ha realizado una COMPRA por USD {} en {}.\n\n"
+            "Fecha/Hora: 17/12/2026 14:06:09\n\nProtéjase contra fraudes electrónicos."
+        )
+        cases = [
+            ("3.25", "3.25", "MC DONALDS SALVADOR DE SAN SALVADOR SV"),
+            ("4", "4", "BOMBOM SUC. ESCALON SAN SALVADOR SV"),
+            ("3.3", "3.30", "N1CO*WAZZUP DOG SAN SALVADOR SV"),
+            ("2,000", "2000", "WOMPI TRADER SA DE C.V. SV"),
+        ]
+        for written, amount, merchant in cases:
+            with self.subTest(written):
+                parsed = agricola_parse("x", body.format(written, merchant), "x")
+                self.assertEqual(parsed.amount, Decimal(amount))
+                self.assertEqual(parsed.date, dt.date(2026, 12, 17))
+                self.assertEqual(parsed.merchant, merchant)
+                self.assertEqual(parsed.card_last4, "1234")
+                self.assertEqual(parsed.currency, "USD")
+
+    def test_banco_agricola_parser_ignores_other_notices(self):
+        from apps.email_import.bank_parsers import ParseError
+
+        with self.assertRaises(ParseError):
+            agricola_parse("Inicio de sesión", "Hemos detectado un nuevo inicio de sesión", "x")
+
     def test_bac_credomatic_parser_amex(self):
         body = (
             "Estimado/a: WALTER ERNESTO RAMIREZ CASTILLO\n"
@@ -155,6 +183,41 @@ class ParserUnitTests(TestCase):
         self.assertEqual(bac_parse("x", body + "Aprobada", "x").card_last4, "0585")
         with self.assertRaises(ParseError):
             bac_parse("x", body + "Rechazada", "x")
+
+    def test_bac_credomatic_parser_html_converted_to_text(self):
+        # Con el texto real: encabezados en negrita, y en una línea o en varias.
+        body = (
+            "Se acaba de realizar una compra con tu tarjeta *VISA* terminada en *0585*\n\n"
+            "*Detalles del movimiento:*\n\n*Comercio*\n\n*Monto*\n\nN1CO*SELECTOS II\n\n8.10\n\n"
+            "*Fecha y hora*\n\n2026/12/13-18:28:00\n\n*Tipo de la compra*\n\n*Estado*\n\n"
+            "Tarjeta Presente\n\nAprobada"
+        )
+        for text in (body, body.replace("\n\n", " ")):
+            parsed = bac_parse("Alerta PRF BAC Credomatic", text, "info@baccredomatic.com")
+            self.assertEqual(parsed.amount, Decimal("8.10"))
+            self.assertEqual(parsed.date, dt.date(2026, 12, 13))
+            self.assertEqual(parsed.merchant, "N1CO*SELECTOS II")
+            self.assertEqual(parsed.card_last4, "0585")
+
+    def test_bac_credomatic_parser_sistema_de_alertas(self):
+        from apps.email_import.bank_parsers import ParseError
+
+        body = (
+            "Sistema de Alertas BAC Credomatic\n\n9655 :\n\nDetalle de Criterios\n"
+            "Le informa que se ha realizado la siguiente transacción con su tarjeta 9655\n\n"
+            "Detalle de Transacciones\nFecha\tMoneda\tMonto\tComercio\tEstado\n"
+            "20/12/26 00:00\tDólar\t0.50\tCOMPASS LAS RAMBLAS\tAprobado\n\n"
+            "Para consultas y/o transacciones no reconocidas"
+        )
+        parsed = bac_parse("x", body, "PRF_Informa@baccredomatic.sv")
+        self.assertEqual(parsed.amount, Decimal("0.50"))
+        self.assertEqual(parsed.date, dt.date(2026, 12, 20))
+        self.assertEqual(parsed.merchant, "COMPASS LAS RAMBLAS")
+        self.assertEqual(parsed.card_last4, "9655")
+        self.assertEqual(parsed.currency, "USD")
+        for other in (body.replace("Aprobado", "Rechazado"), body.replace("Dólar", "Colón")):
+            with self.assertRaises(ParseError):
+                bac_parse("x", other, "x")
 
     def test_bac_credomatic_parser_raises_on_garbage(self):
         from apps.email_import.bank_parsers import ParseError
@@ -201,6 +264,36 @@ class IngestServiceTests(TestCase):
 
     def _to(self):
         return f"import+{self.ws.inbound_token}@inbound.budget.local"
+
+    def test_hand_forwarded_email_uses_the_original_sender(self):
+        BankEmailSchema.objects.create(
+            bank_name="Banco Cuscatlán", sender_pattern=r"@bancocuscatlan\.com"
+        )
+        body = (
+            "---------- Forwarded message ---------\n"
+            "{} Notificaciones Banco Cuscatlán <notificaciones@bancocuscatlan.com>\n"
+            "Date: Thu, Dec 24, 2026 at 3:14 AM\nSubject: Compra\nTo: <alguien@gmail.com>\n\n\n"
+            "*Estimado Cliente: X*\n\nSe ha realizado una compra con su tarjeta titular de Banco\n"
+            "CUSCATLAN XXXXXXXXXX4321 por USD 31.12 en ANDA PAGO\nAUTOMATICO Z el día\n"
+            "2026-12-24 3:14. Consultas al 22122000."
+        )
+        for label in ("From:", "De:", "> *From:*"):
+            with self.subTest(label):
+                log = ingest_inbound_email(
+                    to=self._to(), sender="Alguien <alguien@gmail.com>",
+                    subject="Fwd: Compra", text=body.format(label),
+                )
+                self.assertEqual(log.status, EmailImportLog.STATUS_PENDING, log.error_message)
+                self.assertEqual(log.extracted_amount, Decimal("31.12"))
+                self.assertEqual(log.extracted_merchant, "ANDA PAGO AUTOMATICO Z")
+                self.assertEqual(log.wallet, self.account)
+
+    def test_hand_forwarded_email_from_an_unknown_sender_fails(self):
+        log = ingest_inbound_email(
+            to=self._to(), sender="alguien@gmail.com", subject="Fwd: x",
+            text="From: Otro <otro@ejemplo.com>\n\nHola",
+        )
+        self.assertEqual(log.status, EmailImportLog.STATUS_FAILED)
 
     def test_resolve_workspace_by_token(self):
         self.assertEqual(resolve_workspace(self._to()), self.ws)

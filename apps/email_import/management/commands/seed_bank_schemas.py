@@ -21,8 +21,10 @@ from apps.email_import.models import BankEmailSchema
 # bank_name -> sender_pattern (regex buscado en el header From completo, ver
 # services._match_schema). Sin patrón todavía = no se siembra (ver el aviso al final).
 BANKS: dict[str, str | None] = {
-    # info@baccredomatic.com -- parser: bank_parsers/bac_credomatic.py
-    "Banco de América Central": r"@baccredomatic\.com",
+    # info@baccredomatic.com y PRF_Informa@baccredomatic.sv -- parser: bank_parsers/bac_credomatic.py
+    "Banco de América Central": r"@baccredomatic\.(com|sv)\b",
+    # canalesdigitales@notificacionesbancoagricola.com -- parser: bank_parsers/banco_agricola.py
+    "Banco Agrícola": r"@notificacionesbancoagricola\.com",
     # notificaciones@bancocuscatlan.com -- parser: bank_parsers/banco_cuscatlan.py
     "Banco Cuscatlán": r"@bancocuscatlan\.com",
     # no-reply@simaninternet.net -- parser: bank_parsers/siman.py
