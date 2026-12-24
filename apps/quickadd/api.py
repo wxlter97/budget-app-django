@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 from django.core import exceptions as django_exceptions
 from django.utils import timezone
 from drf_spectacular.utils import extend_schema
@@ -10,12 +12,16 @@ from rest_framework.views import APIView
 
 from apps.common.api import HasWorkspaceMembership
 from apps.transactions.models import Category, Transaction
-from apps.transactions.services import find_possible_duplicates, guess_category_by_merchant
+from apps.email_import.models import EmailImportLog
+from apps.email_import.services import notify_pending_import
+from apps.transactions.services import find_possible_duplicates, suggest_category
 
 from .authentication import PersonalAccessTokenAuthentication
 from .models import PersonalAccessToken
+from .parsing import parse_amount, parse_notification
 
 AUTO_CATEGORY = "auto"
+MAX_AMOUNT = Decimal(10) ** 12
 
 
 # ---------------------------------------------------------------------------
@@ -97,45 +103,50 @@ class PersonalAccessTokenViewSet(
 # ---------------------------------------------------------------------------
 # Alta rápida (el POST que hace el Atajo)
 # ---------------------------------------------------------------------------
-def _resolve_category(*, workspace, txn_type, merchant, requested):
-    """
-    Devuelve la ``Category`` a usar, o ``None`` si no se pudo resolver
-    (el llamador decide qué hacer — acá se responde con la lista completa
-    para que el Atajo pueda mostrar un menú y reintentar).
-
-    - Si ``requested`` es un id o un nombre real, se usa tal cual.
-    - Si es ``"auto"`` (o no vino), se adivina por la categoría más frecuente
-      entre transacciones pasadas cuya descripción contenga el comercio —
-      así "aprende" de cómo se categorizó ese mismo comercio antes.
-    """
+def _find_category(*, workspace, txn_type, requested):
+    """La ``Category`` con ese id o nombre exacto, o ``None``."""
     assignable = Category.objects.filter(
         workspace=workspace, type=txn_type, parent__isnull=False
     )
 
-    if requested and requested != AUTO_CATEGORY:
-        try:
-            match = assignable.filter(pk=requested).first()
-        except (ValueError, django_exceptions.ValidationError):
-            match = None
-        if match is None:
-            match = assignable.filter(name__iexact=requested).first()
-        return match
-
-    return guess_category_by_merchant(workspace=workspace, txn_type=txn_type, merchant=merchant)
+    try:
+        match = assignable.filter(pk=requested).first()
+    except (ValueError, django_exceptions.ValidationError):
+        match = None
+    return match or assignable.filter(name__iexact=requested).first()
 
 
 class QuickAddSerializer(serializers.Serializer):
-    amount = serializers.DecimalField(max_digits=14, decimal_places=2)
-    merchant = serializers.CharField(max_length=255)
-    # Id de categoría, nombre exacto, o "auto" (default) para adivinar por
-    # comercio. Si no se puede adivinar, la respuesta trae `categories` con
-    # las opciones para que el Atajo pregunte y reintente con el id elegido.
+    # Texto y no `DecimalField`: el iPhone manda «$12.50».
+    amount = serializers.CharField(max_length=40, required=False, allow_blank=True)
+    merchant = serializers.CharField(max_length=255, required=False, allow_blank=True)
+    # En vez de monto y comercio, una notificación tal cual llegó: se leen del texto.
+    title = serializers.CharField(max_length=255, required=False, default="", allow_blank=True)
+    text = serializers.CharField(max_length=2000, required=False, default="", allow_blank=True)
+    # Id de categoría, nombre exacto, o "auto" (default) para adivinar por comercio.
     category = serializers.CharField(required=False, default=AUTO_CATEGORY, allow_blank=True)
     type = serializers.ChoiceField(
         choices=[Transaction.TYPE_EXPENSE, Transaction.TYPE_INCOME],
         default=Transaction.TYPE_EXPENSE,
     )
     date = serializers.DateField(required=False)
+
+    def validate(self, attrs):
+        if attrs["title"] or attrs["text"]:
+            amount, merchant = parse_notification(attrs["title"], attrs["text"])
+            attrs["from_notification"] = True
+            attrs["merchant"] = attrs.get("merchant") or merchant
+            attrs["amount"] = parse_amount(attrs.get("amount")) or amount
+            return attrs
+        attrs["from_notification"] = False
+        attrs["amount"] = parse_amount(attrs.get("amount"))
+        if not attrs["amount"]:
+            raise ValidationError({"amount": "Falta un monto mayor que 0."})
+        if attrs["amount"] >= MAX_AMOUNT:
+            raise ValidationError({"amount": "El monto es demasiado grande."})
+        if not attrs.get("merchant"):
+            raise ValidationError({"merchant": "Falta el comercio."})
+        return attrs
 
 
 class QuickAddResultSerializer(serializers.Serializer):
@@ -159,9 +170,12 @@ class QuickAddView(APIView):
     token trae fijos el workspace y la cartera, así el body sólo necesita
     monto y comercio.
 
-    Si ``category`` se omite (o es ``"auto"``) y no hay suficiente historial
-    para adivinarla, responde 400 con la lista de categorías del workspace
-    para que el Atajo muestre un menú y reintente con el id elegido.
+    También acepta una notificación completa (``title`` y ``text``), de la que
+    lee el monto y el comercio.
+
+    Sin ``category`` (o con ``"auto"``) la adivina. Si no puede, el gasto no se
+    pierde: queda pendiente en la bandeja de importaciones y responde 202. Una
+    ``category`` que no existe responde 400 con la lista de categorías.
     """
 
     authentication_classes = [PersonalAccessTokenAuthentication]
@@ -186,13 +200,27 @@ class QuickAddView(APIView):
         # seguir funcionando.
         require_feature_for_workspace(workspace, "quick_add")
 
-        category = _resolve_category(
-            workspace=workspace,
-            txn_type=txn_type,
-            merchant=data["merchant"],
-            requested=data.get("category") or AUTO_CATEGORY,
-        )
-        if category is None:
+        if data["amount"] is None or not 0 < data["amount"] < MAX_AMOUNT:
+            # Una app también avisa cosas sin monto (promociones, inicios de sesión).
+            return Response({"status": "ignored", "detail": "La notificación no trae un monto."})
+
+        requested = data.get("category") or AUTO_CATEGORY
+        if requested == AUTO_CATEGORY:
+            suggestion = suggest_category(
+                workspace=workspace, txn_type=txn_type, merchant=data["merchant"]
+            )
+            category = suggestion.category
+            # Un aviso con monto puede no ser una compra (un abono, una promoción):
+            # sólo se registra solo si el comercio ya es conocido.
+            if data["from_notification"] and not suggestion.is_clear:
+                category = None
+        else:
+            category = _find_category(
+                workspace=workspace, txn_type=txn_type, requested=requested
+            )
+        # La bandeja sólo registra gastos: un ingreso sin categoría pide elegirla.
+        to_inbox = requested == AUTO_CATEGORY and txn_type == Transaction.TYPE_EXPENSE
+        if category is None and not to_inbox:
             options = Category.objects.filter(
                 workspace=workspace, type=txn_type, parent__isnull=False
             ).values("id", "name")
@@ -212,6 +240,9 @@ class QuickAddView(APIView):
                 },
                 status=409,
             )
+
+        if category is None:
+            return self._leave_pending(token, data, date)
 
         txn = Transaction.objects.create(
             type=txn_type,
@@ -233,4 +264,33 @@ class QuickAddView(APIView):
                 "wallet": wallet.name,
             },
             status=201,
+        )
+
+    def _leave_pending(self, token, data, date):
+        pending = EmailImportLog.objects.filter(
+            workspace=token.workspace,
+            wallet=token.wallet,
+            status=EmailImportLog.STATUS_PENDING,
+            extracted_amount=data["amount"],
+            extracted_merchant=data["merchant"],
+            extracted_date=date,
+        ).first()
+        if pending is None:  # el Atajo puede dispararse dos veces por el mismo aviso
+            pending = EmailImportLog.objects.create(
+                workspace=token.workspace,
+                wallet=token.wallet,
+                raw_email_subject=data["title"] or "Atajo del iPhone",
+                raw_email_body=data["text"],
+                extracted_amount=data["amount"],
+                extracted_merchant=data["merchant"],
+                extracted_date=date,
+            )
+            notify_pending_import(pending, title="Gasto por revisar")
+        return Response(
+            {
+                "status": "pending",
+                "detail": "Quedó en Importaciones para que elijas la categoría.",
+                "import_id": pending.id,
+            },
+            status=202,
         )

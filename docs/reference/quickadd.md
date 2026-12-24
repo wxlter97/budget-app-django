@@ -43,14 +43,19 @@ idea es que el body sólo necesite el monto y el comercio; todo lo demás
 - **Un token = una cartera**: no es una limitación grave en la práctica —
   cada Atajo/dispositivo representa "una cartera" (p. ej. la tarjeta de
   Apple Pay); para otra cartera se genera otro token.
-- **Categoría "auto"**: si `category` se omite o es `"auto"` (default), se
-  adivina por la categoría más frecuente entre transacciones pasadas cuya
-  descripción contenga el comercio (`guess_category_by_merchant`) — el mismo
-  mecanismo que usa `email_import`. Si no hay suficiente historial para
-  adivinar, la respuesta es 400 con la lista completa de categorías
-  asignables del workspace, para que el Atajo muestre un menú nativo y
-  reintente mandando el `id` elegido. `category` acepta también un id o un
-  nombre exacto (case-insensitive) de categoría.
+- **Dos formas de mandar el gasto**: `amount` + `merchant` (el disparador
+  «Wallet» de Atajos los da por separado, y el monto viene con símbolo), o
+  `title` + `text` con una notificación tal cual llegó (disparador
+  «Notificación», iOS 27), de la que `parsing.py` lee monto y comercio. Una
+  notificación sin monto responde 200 con `status: ignored`.
+- **Categoría "auto"**: si `category` se omite o es `"auto"` (default), la
+  decide `suggest_category` (reglas por comercio y después historial). Si no
+  hay sugerencia, el gasto queda como `EmailImportLog` pendiente en la bandeja
+  de importaciones y responde 202: la automatización corre sin nadie mirando y
+  un error lo perdía. Con una notificación se exige además que la sugerencia
+  sea clara (`is_clear`), porque un aviso con monto puede no ser una compra.
+  `category` acepta también un id o un nombre exacto; si no existe, responde
+  400 con la lista de categorías asignables.
 - **Duplicados**: antes de crear, se chequea `find_possible_duplicates`
   (misma cartera, monto, fecha cercana); si hay coincidencia, responde 409
   en vez de duplicar el gasto — cubre el caso de un Atajo que se dispara dos

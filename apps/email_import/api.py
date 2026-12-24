@@ -245,7 +245,9 @@ class EmailImportLogViewSet(
     ).all()
 
     def get_queryset(self):
-        qs = super().get_queryset().filter(workspace=self.request.workspace)
+        qs = services.visible_import_logs(
+            super().get_queryset(), self.request.workspace, self.request.user
+        )
         status_param = self.request.query_params.get("status")
         if status_param:
             qs = qs.filter(status=status_param)

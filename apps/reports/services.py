@@ -355,6 +355,7 @@ def category_trends(workspace, user, months=6):
 def dashboard_summary(workspace, user, today=None):
     today = today or timezone.localdate()
     from apps.email_import.models import EmailImportLog
+    from apps.email_import.services import visible_import_logs
 
     # Una sola lectura de las tasas para las tres cuentas de abajo.
     rate_map = get_rate_map(workspace)
@@ -363,8 +364,8 @@ def dashboard_summary(workspace, user, today=None):
         "month": this_month,
         "net_worth": net_worth_breakdown(workspace, user, rate_map=rate_map)["net"],
         "base_currency": workspace.base_currency,
-        "pending_email_imports": EmailImportLog.objects.filter(
-            workspace=workspace, status=EmailImportLog.STATUS_PENDING
+        "pending_email_imports": visible_import_logs(
+            EmailImportLog.objects.filter(status=EmailImportLog.STATUS_PENDING), workspace, user
         ).count(),
         "top_expense_categories": spending_by_category(
             workspace, user, today.year, today.month, rate_map=rate_map
