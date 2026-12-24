@@ -85,6 +85,8 @@ class BudgetRowSerializer(serializers.Serializer):
 
 class BudgetTotalsSerializer(serializers.Serializer):
     budgeted = _Money()
+    # Lo acumulado de períodos anteriores: `remaining` ya lo incluye.
+    provision = _Money()
     spent = _Money()
     remaining = _Money()
 
@@ -94,6 +96,7 @@ class BudgetGroupSerializer(serializers.Serializer):
     group_name = serializers.CharField()
     is_savings = serializers.BooleanField()
     budgeted = _Money()
+    provision = _Money()
     spent = _Money()
     remaining = _Money()
     rows = BudgetRowSerializer(many=True)
@@ -108,6 +111,8 @@ class BudgetReportSerializer(serializers.Serializer):
     # Sólo gasto; las metas de ahorro se suman aparte.
     totals = BudgetTotalsSerializer()
     savings = BudgetTotalsSerializer()
+    # Gastado en el período pero marcado "fuera de presupuesto".
+    off_budget = _Money()
 
 
 class ScheduledItemSerializer(serializers.Serializer):

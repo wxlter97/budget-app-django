@@ -24,6 +24,8 @@ from apps.transactions.models import (
 )
 from apps.transactions.services import (
     EXPENSE_Q,
+    INCOME_Q,
+    NET_AMOUNT,
     SAVINGS_IN_Q,
     SAVINGS_OUT_Q,
     _advance,
@@ -35,14 +37,14 @@ from apps.workspaces.models import Workspace
 from .models import MonthlySnapshot
 
 
-def _sum_converted(qs, rate_map, amount_field="amount", currency_field="currency"):
-    """Como `_sum`, pero convirtiendo cada fila a la moneda base antes de
+def _sum_converted(qs, rate_map):
+    """Como `_sum`, sin lo reembolsado y convirtiendo cada fila a la moneda base antes de
     sumar -- `Sum()` de la base de datos no puede aplicar una tasa distinta
     por fila. Las filas en una moneda sin tasa configurada simplemente no
     se cuentan (ver `apps.workspaces.currency.convert`)."""
     total = Decimal("0")
-    for row in qs.values(amount_field, currency_field):
-        converted = convert(row[amount_field], row[currency_field], rate_map)
+    for row in qs.values("currency", net=NET_AMOUNT):
+        converted = convert(row["net"], row["currency"], rate_map)
         if converted is not None:
             total += converted
     return total
@@ -99,8 +101,6 @@ def net_worth(workspace) -> Decimal:
 _BUDGET_Q = Q(type=Transaction.TYPE_EXPENSE) | Q(
     type=Transaction.TYPE_TRANSFER, category__isnull=False
 )
-# Dinero que se gasta y se clasifica: lo mismo, sin lo que entra o sale de un ahorro.
-_OUTFLOW_Q = _BUDGET_Q & ~SAVINGS_IN_Q & ~SAVINGS_OUT_Q
 
 
 def savings_net(qs, rate_map):
@@ -115,14 +115,14 @@ def spending_by_category(workspace, user, year, month, rate_map=None):
     rows = (
         visible_transactions(workspace, user)
         .filter(date__year=year, date__month=month)
-        .filter(_OUTFLOW_Q, category__isnull=False)
-        .values("category_id", "category__name", "amount", "currency")
+        .filter(EXPENSE_Q, category__isnull=False)
+        .values("category_id", "category__name", "currency", net=NET_AMOUNT)
     )
 
     totals: dict[str, dict] = {}
     order = []
     for r in rows:
-        converted = convert(r["amount"], r["currency"], rate_map)
+        converted = convert(r["net"], r["currency"], rate_map)
         if converted is None:
             continue
         key = str(r["category_id"])
@@ -177,9 +177,9 @@ def budget_vs_actual(workspace, user, period_start):
         .filter(date__gte=period_start, date__lte=period_end, counts_toward_budget=True)
         .filter(_BUDGET_Q)
         .annotate(is_withdrawal=Case(When(SAVINGS_OUT_Q, then=True), default=False))
-        .values("category", "category__is_savings", "amount", "currency", "is_withdrawal")
+        .values("category", "category__is_savings", "currency", "is_withdrawal", net=NET_AMOUNT)
     ):
-        converted = convert(row["amount"], row["currency"], rate_map)
+        converted = convert(row["net"], row["currency"], rate_map)
         if converted is None:
             continue
         if row["category__is_savings"] and row["is_withdrawal"]:
@@ -214,7 +214,7 @@ def budget_vs_actual(workspace, user, period_start):
                 "category_name": cat.name if cat else None,
                 "budgeted": budgeted,
                 "spent": used,
-                "remaining": budgeted - used,
+                "remaining": budgeted + provisions.get(cid, Decimal("0")) - used,
                 "provision": provisions.get(cid, Decimal("0")),
                 "is_savings": bool(cat and cat.is_savings),
             }
@@ -224,10 +224,17 @@ def budget_vs_actual(workspace, user, period_start):
     def total(savings):
         return {
             key: sum((r[key] for r in rows if r["is_savings"] is savings), Decimal("0"))
-            for key in ("budgeted", "spent", "remaining")
+            for key in ("budgeted", "provision", "spent", "remaining")
         }
 
     groups = _group_budget_rows(rows, cats)
+    # Lo marcado "fuera de presupuesto": explica por qué este total no es el de Inicio.
+    off_budget = _sum_converted(
+        visible_transactions(workspace, user).filter(
+            EXPENSE_Q, date__gte=period_start, date__lte=period_end, counts_toward_budget=False
+        ),
+        rate_map,
+    )
     return {
         "period_start": period_start,
         "period_end": period_end,
@@ -236,6 +243,7 @@ def budget_vs_actual(workspace, user, period_start):
         "groups": groups,
         "totals": total(savings=False),
         "savings": total(savings=True),
+        "off_budget": off_budget,
     }
 
 
@@ -263,6 +271,7 @@ def _group_budget_rows(rows, cats):
                 "group_name": gname or "Sin grupo",
                 "is_savings": row["is_savings"],
                 "budgeted": Decimal("0"),
+                "provision": Decimal("0"),
                 "spent": Decimal("0"),
                 "remaining": Decimal("0"),
                 "rows": [],
@@ -271,6 +280,7 @@ def _group_budget_rows(rows, cats):
         b = buckets[key]
         b["rows"].append(row)
         b["budgeted"] += row["budgeted"]
+        b["provision"] += row["provision"]
         b["spent"] += row["spent"]
         b["remaining"] += row["remaining"]
 
@@ -293,7 +303,7 @@ def monthly_cashflow(workspace, user, months=6, until=None, rate_map=None):
     series = []
     for year, month in periods:
         month_txns = txns.filter(date__year=year, date__month=month)
-        income = _sum_converted(month_txns.filter(type=Transaction.TYPE_INCOME), rate_map)
+        income = _sum_converted(month_txns.filter(INCOME_Q), rate_map)
         expenses = _sum_converted(month_txns.filter(EXPENSE_Q), rate_map)
         series.append(
             {
@@ -555,7 +565,7 @@ def close_month(year, month, workspace=None):
             defaults={
                 "total_net_worth": net_worth(ws),
                 "total_income": _sum_converted(
-                    month_txns.filter(type=Transaction.TYPE_INCOME), rate_map
+                    month_txns.filter(INCOME_Q), rate_map
                 ),
                 "total_expenses": _sum_converted(
                     month_txns.filter(EXPENSE_Q), rate_map
@@ -618,38 +628,43 @@ def close_previous_budget_period(workspace=None, as_of=None):
 
 
 def _rollover_budget_period(workspace, period_start):
-    """Suma el sobrante (presupuesto - gasto real) de cada categoría, para
-    ese período, a su provisión acumulada (si el workspace y la categoría
-    la tienen encendida)."""
+    """Al cerrar un período, lo acumulado de cada categoría pasa a ser lo que le
+    quedó: lo que tenía, más su presupuesto, menos lo gastado. Si se gastó de más,
+    sale de lo acumulado; nunca baja de cero."""
     if not workspace.rollover_surplus:
         return
     period_end = periods.period_end(period_start, workspace.budget_period)
     rate_map = get_rate_map(workspace)
-    budgets = CategoryBudget.objects.filter(
-        workspace=workspace, period_start=period_start
-    ).select_related("category")
-
-    for budget in budgets:
-        # Una meta de ahorro sin cumplir no es "sobrante".
-        if not budget.category.rollover_surplus or budget.category.is_savings:
-            continue
+    budgets = dict(
+        CategoryBudget.objects.filter(
+            workspace=workspace, period_start=period_start
+        ).values_list("category_id", "amount")
+    )
+    accumulated = dict(
+        CategoryProvision.objects.filter(
+            category__workspace=workspace, accumulated_amount__gt=0
+        ).values_list("category_id", "accumulated_amount")
+    )
+    # Una meta de ahorro sin cumplir no es "sobrante".
+    for category in Category.objects.filter(
+        id__in=set(budgets) | set(accumulated), rollover_surplus=True, is_savings=False
+    ):
         spent = _sum_converted(
             Transaction.objects.filter(
-                category=budget.category,
+                _BUDGET_Q,
+                category=category,
                 date__gte=period_start,
                 date__lte=period_end,
                 counts_toward_budget=True,
             ),
             rate_map,
         )
-        leftover = budget.amount - spent
-        if leftover <= 0:
+        before = accumulated.get(category.id, Decimal("0"))
+        after = max(Decimal("0"), before + budgets.get(category.id, Decimal("0")) - spent)
+        if after == before:
             continue
-
-        provision, _ = CategoryProvision.objects.get_or_create(category=budget.category)
-        CategoryProvision.objects.filter(pk=provision.pk).update(
-            accumulated_amount=F("accumulated_amount") + leftover,
-            last_updated=timezone.localdate(),
+        CategoryProvision.objects.update_or_create(
+            category=category, defaults={"accumulated_amount": after}
         )
 
 
@@ -704,12 +719,12 @@ def _insight_weekend(workspace, qs, rate_map, today, first_date, week_label):
     calendario (sábado/domingo) vs. por día calendario (lunes a viernes) en
     la ventana, contando también los días sin ningún gasto."""
     since = max(today - dt.timedelta(days=_WEEKEND_LOOKBACK_DAYS), first_date)
-    rows = qs.filter(_OUTFLOW_Q, date__gte=since, date__lte=today).values(
-        "date", "amount", "currency"
+    rows = qs.filter(EXPENSE_Q, date__gte=since, date__lte=today).values(
+        "date", "currency", net=NET_AMOUNT
     )
     weekend_total = weekday_total = Decimal("0")
     for r in rows:
-        converted = convert(r["amount"], r["currency"], rate_map)
+        converted = convert(r["net"], r["currency"], rate_map)
         if converted is None:
             continue
         if r["date"].weekday() >= 5:
@@ -749,7 +764,7 @@ def _insight_post_income(workspace, qs, rate_map, today, first_date, week_label)
     ventana."""
     since = max(today - dt.timedelta(days=_POST_INCOME_LOOKBACK_DAYS), first_date)
     income_dates = set(
-        qs.filter(type=Transaction.TYPE_INCOME, date__gte=since, date__lte=today).values_list(
+        qs.filter(INCOME_Q, date__gte=since, date__lte=today).values_list(
             "date", flat=True
         )
     )
@@ -765,12 +780,12 @@ def _insight_post_income(workspace, qs, rate_map, today, first_date, week_label)
     if not post_income_dates:
         return None
 
-    rows = qs.filter(_OUTFLOW_Q, date__gte=since, date__lte=today).values(
-        "date", "amount", "currency"
+    rows = qs.filter(EXPENSE_Q, date__gte=since, date__lte=today).values(
+        "date", "currency", net=NET_AMOUNT
     )
     post_total = other_total = Decimal("0")
     for r in rows:
-        converted = convert(r["amount"], r["currency"], rate_map)
+        converted = convert(r["net"], r["currency"], rate_map)
         if converted is None:
             continue
         if r["date"] in post_income_dates:
@@ -804,13 +819,13 @@ def _insight_small_purchases(workspace, qs, rate_map, today, first_date, week_la
     """"Gasto hormiga" -- cuánto suman este mes las compras chicas
     (menores a `_SMALL_PURCHASE_THRESHOLD`, en la moneda base)."""
     month_start = today.replace(day=1)
-    rows = qs.filter(_OUTFLOW_Q, date__gte=month_start, date__lte=today).values(
-        "amount", "currency"
+    rows = qs.filter(EXPENSE_Q, date__gte=month_start, date__lte=today).values(
+        "currency", net=NET_AMOUNT
     )
     total = Decimal("0")
     count = 0
     for r in rows:
-        converted = convert(r["amount"], r["currency"], rate_map)
+        converted = convert(r["net"], r["currency"], rate_map)
         if converted is None or converted >= _SMALL_PURCHASE_THRESHOLD:
             continue
         total += converted
@@ -833,12 +848,12 @@ def _insight_peak_day(workspace, qs, rate_map, today, first_date, week_label):
     por día calendario, comparado contra el promedio del resto de los
     días."""
     since = max(today - dt.timedelta(days=_PEAK_DAY_LOOKBACK_DAYS), first_date)
-    rows = qs.filter(_OUTFLOW_Q, date__gte=since, date__lte=today).values(
-        "date", "amount", "currency"
+    rows = qs.filter(EXPENSE_Q, date__gte=since, date__lte=today).values(
+        "date", "currency", net=NET_AMOUNT
     )
     totals_by_weekday = defaultdict(Decimal)
     for r in rows:
-        converted = convert(r["amount"], r["currency"], rate_map)
+        converted = convert(r["net"], r["currency"], rate_map)
         if converted is None:
             continue
         totals_by_weekday[r["date"].weekday()] += converted
@@ -885,13 +900,13 @@ def _category_month_stats(qs, rate_map, today):
     current_counts = defaultdict(int)
     names = {}
     rows = qs.filter(
-        _OUTFLOW_Q, category__isnull=False, date__gte=month_start, date__lte=today
-    ).values("category_id", "category__name", "amount", "currency")
+        EXPENSE_Q, category__isnull=False, date__gte=month_start, date__lte=today
+    ).values("category_id", "category__name", "currency", net=NET_AMOUNT)
     for r in rows:
         cat_id = r["category_id"]
         names[cat_id] = r["category__name"]
         current_counts[cat_id] += 1
-        converted = convert(r["amount"], r["currency"], rate_map)
+        converted = convert(r["net"], r["currency"], rate_map)
         if converted is not None:
             current_totals[cat_id] += converted
 
@@ -904,11 +919,11 @@ def _category_month_stats(qs, rate_map, today):
         prev_end = cursor - dt.timedelta(days=1)
         baseline_days += (prev_end - prev_start).days + 1
         rows = qs.filter(
-            _OUTFLOW_Q, category__isnull=False, date__gte=prev_start, date__lte=prev_end
-        ).values("category_id", "amount", "currency")
+            EXPENSE_Q, category__isnull=False, date__gte=prev_start, date__lte=prev_end
+        ).values("category_id", "currency", net=NET_AMOUNT)
         for r in rows:
             baseline_counts[r["category_id"]] += 1
-            converted = convert(r["amount"], r["currency"], rate_map)
+            converted = convert(r["net"], r["currency"], rate_map)
             if converted is not None:
                 baseline_totals[r["category_id"]] += converted
         cursor = prev_start

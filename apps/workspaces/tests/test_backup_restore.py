@@ -20,6 +20,7 @@ from apps.transactions.models import (
     Tag,
     Transaction,
 )
+from apps.transactions.services import register_refund
 from apps.workspaces.models import Membership, Workspace
 from apps.workspaces.services import export_backup, import_backup
 
@@ -169,6 +170,16 @@ class BackupRestoreServiceTests(APITestCase):
         restored_txn = Transaction.objects.get(id=txn1_id)
         self.assertEqual([t.id for t in restored_txn.tags.all()], [tag_id])
         self.assertEqual(restored_txn.created_by_id, self.owner.id)
+
+    def test_refund_stays_linked_to_its_expense(self):
+        register_refund(
+            original=self.txn1, amount=Decimal("15.00"), date=dt.date(2026, 9, 5),
+            wallet=self.parent_wallet, created_by=self.owner,
+        )
+        import_backup(self.ws, export_backup(self.ws), self.owner)
+        restored = Transaction.objects.get(id=self.txn1.id)
+        self.assertTrue(restored.is_refunded)
+        self.assertEqual(restored.refunded_amount, Decimal("15.00"))
 
     def test_extra_cards_round_trip(self):
         WalletCard.objects.create(wallet=self.parent_wallet, last4="9126", label="Adicional")

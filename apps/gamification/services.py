@@ -125,7 +125,7 @@ def monthly_savings_percentage(workspace, year: int, month: int) -> Decimal | No
     marcados fuera de presupuesto -- es el ahorro de caja real, no el
     envelope budgeting). `None` sin ingresos ese mes (el % no tiene sentido)."""
     from apps.transactions.models import Transaction
-    from apps.transactions.services import EXPENSE_Q
+    from apps.transactions.services import EXPENSE_Q, INCOME_Q, NET_AMOUNT
 
     first = date_cls(year, month, 1)
     last = date_cls(year, month, calendar.monthrange(year, month)[1])
@@ -133,13 +133,12 @@ def monthly_savings_percentage(workspace, year: int, month: int) -> Decimal | No
         wallet__workspace=workspace,
         date__gte=first,
         date__lte=last,
-        type__in=[Transaction.TYPE_INCOME, Transaction.TYPE_EXPENSE],
     ).aggregate(
         income=Sum(
-            Case(When(type=Transaction.TYPE_INCOME, then=F("amount")), default=Decimal("0"), output_field=_MONEY)
+            Case(When(INCOME_Q, then=F("amount")), default=Decimal("0"), output_field=_MONEY)
         ),
         expense=Sum(
-            Case(When(EXPENSE_Q, then=F("amount")), default=Decimal("0"), output_field=_MONEY)
+            Case(When(EXPENSE_Q, then=NET_AMOUNT), default=Decimal("0"), output_field=_MONEY)
         ),
     )
     income = totals["income"] or Decimal("0")

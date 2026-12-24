@@ -1,5 +1,8 @@
+from decimal import Decimal
+
 from django.conf import settings
 from django.db import models
+from django.db.models.functions import Least
 
 from apps.accounts.models import Wallet
 from apps.common.models import BaseModel
@@ -289,6 +292,11 @@ class Transaction(BaseModel):
     # vuelve a apagar si esa transacción se borra (`TransactionViewSet.
     # perform_destroy`) -- nunca queda desincronizado del movimiento real.
     is_refunded = models.BooleanField(default=False)
+    # Cuánto devolvieron de este gasto. Lo mantiene `save()` del reembolso; los
+    # reportes cuentan `amount - refunded_amount`.
+    refunded_amount = models.DecimalField(
+        max_digits=14, decimal_places=2, default=0, editable=False
+    )
     # Sólo en la transacción de INGRESO que devuelve la plata: a qué gasto
     # reembolsa. `related_name="refund_transactions"` es cómo el gasto
     # original encuentra "su" reembolso (a lo sumo una, hoy) para mostrarlo.
@@ -362,7 +370,21 @@ class Transaction(BaseModel):
             # income / expense: el tipo lo manda la categoría (así, editar la
             # categoría de una transacción cambia su efecto sobre el saldo).
             self.type = self.category.type
+        if self.refunded_amount and self.refunded_amount > Decimal(self.amount):
+            self.refunded_amount = self.amount
         super().save(*args, **kwargs)
+        if self.refund_of_id:
+            self._sync_refunded_amount()
+
+    def _sync_refunded_amount(self):
+        """Lo devuelto del gasto original: se recalcula al crear, editar o borrar
+        (`soft_delete` también pasa por `save`) uno de sus reembolsos."""
+        refunded = Transaction.objects.filter(refund_of_id=self.refund_of_id).aggregate(
+            total=models.Sum("amount")
+        )["total"] or 0
+        Transaction.all_objects.filter(pk=self.refund_of_id).update(
+            refunded_amount=Least(models.F("amount"), Decimal(refunded))
+        )
 
     def __str__(self):
         return f"{self.description} {self.amount}"
@@ -429,6 +451,9 @@ class CategoryBudget(BaseModel):
     workspace = models.ForeignKey(Workspace, on_delete=models.CASCADE, related_name="category_budgets")
     category = models.ForeignKey(Category, on_delete=models.CASCADE, related_name="budgets")
     amount = models.DecimalField(max_digits=14, decimal_places=2)
+    # La parte de `amount` que vino de otra categoría (negativa si se fue a otra) con
+    # "Cubrir": vale sólo este período, no es el monto que se repite cada mes.
+    moved_amount = models.DecimalField(max_digits=14, decimal_places=2, default=0)
     period_start = models.DateField()
 
     class Meta:

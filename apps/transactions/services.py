@@ -193,12 +193,17 @@ _TRANSFER = Q(type=Transaction.TYPE_TRANSFER)
 _FROM_SAVINGS = Q(wallet__purpose="savings")
 _TO_SAVINGS = Q(to_wallet__purpose="savings")
 
-# Gasto de verdad: lo registrado en una categoría de ahorro no lo es.
-EXPENSE_Q = Q(type=Transaction.TYPE_EXPENSE) & ~Q(category__is_savings=True)
 SAVINGS_IN_Q = Q(type=Transaction.TYPE_EXPENSE, category__is_savings=True) | (
     _TRANSFER & ~_FROM_SAVINGS & (_TO_SAVINGS | Q(category__is_savings=True))
 )
 SAVINGS_OUT_Q = _TRANSFER & _FROM_SAVINGS & ~_TO_SAVINGS
+# Una transferencia con categoría es un gasto: ponerle una es decir en qué se fue.
+EXPENSE_Q = (
+    Q(type=Transaction.TYPE_EXPENSE) | (_TRANSFER & Q(category__isnull=False))
+) & ~SAVINGS_IN_Q & ~SAVINGS_OUT_Q
+# Un reembolso no es un ingreso: baja el gasto que devuelve (`refunded_amount`).
+INCOME_Q = Q(type=Transaction.TYPE_INCOME) & ~Q(refund_of__is_deleted=False)
+NET_AMOUNT = F("amount") - F("refunded_amount")
 
 
 # ---------------------------------------------------------------------------
