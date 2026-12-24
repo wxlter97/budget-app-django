@@ -265,6 +265,36 @@ class IngestServiceTests(TestCase):
     def _to(self):
         return f"import+{self.ws.inbound_token}@inbound.budget.local"
 
+    def test_hand_forwarded_email_uses_the_original_sender(self):
+        BankEmailSchema.objects.create(
+            bank_name="Banco Cuscatlán", sender_pattern=r"@bancocuscatlan\.com"
+        )
+        body = (
+            "---------- Forwarded message ---------\n"
+            "{} Notificaciones Banco Cuscatlán <notificaciones@bancocuscatlan.com>\n"
+            "Date: Thu, Dec 24, 2026 at 3:14 AM\nSubject: Compra\nTo: <alguien@gmail.com>\n\n\n"
+            "*Estimado Cliente: X*\n\nSe ha realizado una compra con su tarjeta titular de Banco\n"
+            "CUSCATLAN XXXXXXXXXX4321 por USD 31.12 en ANDA PAGO\nAUTOMATICO Z el día\n"
+            "2026-12-24 3:14. Consultas al 22122000."
+        )
+        for label in ("From:", "De:", "> *From:*"):
+            with self.subTest(label):
+                log = ingest_inbound_email(
+                    to=self._to(), sender="Alguien <alguien@gmail.com>",
+                    subject="Fwd: Compra", text=body.format(label),
+                )
+                self.assertEqual(log.status, EmailImportLog.STATUS_PENDING, log.error_message)
+                self.assertEqual(log.extracted_amount, Decimal("31.12"))
+                self.assertEqual(log.extracted_merchant, "ANDA PAGO AUTOMATICO Z")
+                self.assertEqual(log.wallet, self.account)
+
+    def test_hand_forwarded_email_from_an_unknown_sender_fails(self):
+        log = ingest_inbound_email(
+            to=self._to(), sender="alguien@gmail.com", subject="Fwd: x",
+            text="From: Otro <otro@ejemplo.com>\n\nHola",
+        )
+        self.assertEqual(log.status, EmailImportLog.STATUS_FAILED)
+
     def test_resolve_workspace_by_token(self):
         self.assertEqual(resolve_workspace(self._to()), self.ws)
         self.assertEqual(
