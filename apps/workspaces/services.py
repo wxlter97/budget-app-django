@@ -90,7 +90,7 @@ def wipe_workspace_data(workspace, scope="movimientos"):
     """
     from apps.accounts.models import Wallet
     from apps.accounts.services import recompute_wallet_balance
-    from apps.reports.models import MonthlySnapshot
+    from apps.reports.models import DebtPlan, MonthlySnapshot
     from apps.transactions.models import (
         Category,
         CategoryBudget,
@@ -114,6 +114,8 @@ def wipe_workspace_data(workspace, scope="movimientos"):
     deleted["category_budgets"] = CategoryBudget.all_objects.filter(
         workspace=workspace
     ).delete()[0]
+    # Sus deudas y su pago programado ya no son los mismos.
+    DebtPlan.all_objects.filter(workspace=workspace).delete()
     deleted["monthly_snapshots"] = MonthlySnapshot.all_objects.filter(
         workspace=workspace
     ).delete()[0]
@@ -216,6 +218,7 @@ def export_backup(workspace):
                 "goal_amount": _dec(w.goal_amount),
                 "goal_date": _iso(w.goal_date),
                 "monthly_contribution": _dec(w.monthly_contribution),
+                "is_emergency_fund": w.is_emergency_fund,
                 "credit_limit": _dec(w.credit_limit),
                 "card_last4": w.card_last4,
                 "extra_cards": [
@@ -526,6 +529,7 @@ def import_backup(workspace, data, requesting_user):
                 goal_amount=row.get("goal_amount"),
                 goal_date=row.get("goal_date"),
                 monthly_contribution=row.get("monthly_contribution"),
+                is_emergency_fund=_coalesce(row, "is_emergency_fund", True),
                 credit_limit=row.get("credit_limit"),
                 card_last4=row.get("card_last4"),
                 billing_cycle_day=row.get("billing_cycle_day"),

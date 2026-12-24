@@ -120,6 +120,8 @@ class Wallet(BaseModel):
     )
 
     # --- Ahorro ---
+    # Si es False, no cuenta como fondo de emergencia (el viaje, el carro).
+    is_emergency_fund = models.BooleanField(default=True, db_default=True)
     goal_amount = models.DecimalField(
         max_digits=14, decimal_places=2, null=True, blank=True
     )

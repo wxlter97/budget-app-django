@@ -25,7 +25,10 @@ from apps.notifications.api import NotificationPreferenceView
 from apps.quickadd.api import QuickAddCategoryView, QuickAddView
 from apps.reports.api import (
     BudgetReportView,
+    ActiveDebtPlanView,
     CanAffordView,
+    DailyBalanceView,
+    SplitIncomeView,
     CashflowView,
     CategoryTrendsView,
     DashboardSummaryView,
@@ -93,6 +96,9 @@ api_v1_patterns = [
     path("reports/period-review/", PeriodReviewView.as_view(), name="report-period-review"),
     path("reports/fixed-costs/", FixedCostsView.as_view(), name="report-fixed-costs"),
     path("reports/debt-plan/", DebtPlanView.as_view(), name="report-debt-plan"),
+    path("reports/debt-plan/active/", ActiveDebtPlanView.as_view(), name="report-debt-plan-active"),
+    path("reports/daily-balance/", DailyBalanceView.as_view(), name="report-daily-balance"),
+    path("reports/split-income/", SplitIncomeView.as_view(), name="report-split-income"),
     path("reports/emergency-fund/", EmergencyFundView.as_view(), name="report-emergency-fund"),
     path("reports/year-review/", YearReviewView.as_view(), name="report-year-review"),
     path("reports/savings-plan/", SavingsPlanView.as_view(), name="report-savings-plan"),

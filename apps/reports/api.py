@@ -1,6 +1,7 @@
 import datetime as dt
 from decimal import Decimal
 
+from django.db import transaction
 from django.utils import timezone
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework import mixins, serializers, viewsets
@@ -467,8 +468,44 @@ class PeriodReviewSerializer(serializers.Serializer):
     over = ReviewOverSerializer(many=True)
     surplus = ReviewItemSerializer(many=True)
     surplus_total = _Money()
+    # Lo que se puede pasar a ahorro, descontándolo de lo acumulado (ver el POST).
+    movable = ReviewItemSerializer(many=True)
+    movable_total = _Money()
     rollover_surplus = serializers.BooleanField()
     suggestions = BudgetSuggestionSerializer(many=True)
+
+
+class TransferPartSerializer(serializers.Serializer):
+    to_wallet = serializers.UUIDField()
+    amount = serializers.DecimalField(max_digits=14, decimal_places=2, min_value=Decimal("0.01"))
+
+
+class MoveSurplusSerializer(serializers.Serializer):
+    period_start = serializers.DateField()
+    amount = serializers.DecimalField(max_digits=14, decimal_places=2, min_value=Decimal("0.01"))
+    from_wallet = serializers.UUIDField()
+    to_wallet = serializers.UUIDField()
+
+
+def _create_transfer(request, from_wallet, to_wallet, amount, description):
+    """Una transferencia de hoy en la moneda base, con las validaciones de siempre."""
+    from apps.accounts.models import Wallet
+    from apps.transactions.api import TransactionSerializer
+
+    base = request.workspace.base_currency
+    if Wallet.objects.filter(
+        workspace=request.workspace, id__in=[from_wallet, to_wallet]
+    ).exclude(currency=base).exists():
+        raise ValidationError({"detail": f"Las dos carteras tienen que estar en {base}."})
+    serializer = TransactionSerializer(
+        data={
+            "type": "transfer", "wallet": from_wallet, "to_wallet": to_wallet,
+            "amount": amount, "date": timezone.localdate(), "description": description,
+        },
+        context={"request": request, "workspace": request.workspace},
+    )
+    serializer.is_valid(raise_exception=True)
+    return serializer.save()
 
 
 class PeriodReviewView(_BaseReportView):
@@ -482,6 +519,35 @@ class PeriodReviewView(_BaseReportView):
         start = self.budget_period_start(request) if "period_start" in request.query_params else None
         data = closing.period_review(request.workspace, request.user, start)
         return Response(PeriodReviewSerializer(data).data)
+
+    @extend_schema(request=MoveSurplusSerializer, responses=PeriodReviewSerializer)
+    def post(self, request):
+        """Pasa a ahorro lo que sobró: crea la transferencia y lo descuenta de lo
+        acumulado, para no contarlo dos veces."""
+        from . import closing, provisions
+
+        serializer = MoveSurplusSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        ws = request.workspace
+        start = periods.period_start(data["period_start"], ws.budget_period, ws.week_start_day)
+        with transaction.atomic():
+            # El sobrante tiene que estar ya en lo acumulado para poder descontarlo. Esto
+            # además bloquea el presupuesto: dos toques seguidos no lo pasan dos veces.
+            services.close_previous_budget_period(ws)
+            review = closing.period_review(ws, request.user, start)
+            if data["amount"] > review["movable_total"]:
+                raise ValidationError(
+                    {"amount": f"De ese período quedan {review['movable_total']:.2f} para pasar."}
+                )
+            transfer = _create_transfer(
+                request, data["from_wallet"], data["to_wallet"], data["amount"],
+                "Lo que sobró del presupuesto",
+            )
+            provisions.take_from_provisions(review["movable"], data["amount"], transfer)
+        return Response(
+            PeriodReviewSerializer(closing.period_review(ws, request.user, start)).data
+        )
 
 
 class FixedCostSerializer(serializers.Serializer):
@@ -593,10 +659,92 @@ class DebtPlanView(_BaseReportView):
         return Response(DebtPlanSerializer(data).data)
 
 
+class PlanTargetSerializer(serializers.Serializer):
+    wallet = serializers.UUIDField()
+    name = serializers.CharField()
+
+
+class ActiveDebtPlanSerializer(serializers.Serializer):
+    strategy = serializers.CharField()
+    extra = _Money()
+    started_on = serializers.DateField()
+    ends_on = serializers.DateField()
+    starting_total = _Money()
+    actual_total = _Money()
+    expected_total = _Money()
+    difference = _Money()
+    status = serializers.ChoiceField(choices=["on_track", "ahead", "behind", "done"])
+    recurring = serializers.UUIDField(allow_null=True)
+    target = PlanTargetSerializer(allow_null=True)
+    needs_retarget = serializers.BooleanField()
+
+
+class DebtPlanStatusSerializer(serializers.Serializer):
+    plan = ActiveDebtPlanSerializer(allow_null=True)
+
+
+class FollowDebtPlanSerializer(serializers.Serializer):
+    strategy = serializers.ChoiceField(choices=["avalanche", "snowball"])
+    extra = serializers.DecimalField(max_digits=14, decimal_places=2, min_value=Decimal("0"))
+    # Con cartera, el pago extra queda programado cada mes desde `first_payment`.
+    from_wallet = serializers.UUIDField(required=False, allow_null=True)
+    first_payment = serializers.DateField(required=False)
+
+    def validate(self, attrs):
+        if attrs.get("from_wallet"):
+            if attrs["extra"] <= 0:
+                raise serializers.ValidationError({"extra": "Poné cuánto vas a pagar de más."})
+            if attrs.get("first_payment", timezone.localdate()) < timezone.localdate():
+                raise serializers.ValidationError({"first_payment": "Elegí una fecha de hoy en adelante."})
+        return attrs
+
+
+class ActiveDebtPlanView(_BaseReportView):
+    """El plan de deudas que se está siguiendo: empezarlo, ver cómo va y dejarlo."""
+
+    def _respond(self, request):
+        from . import closing
+
+        plan = closing.active_debt_plan(request.workspace, request.user)
+        return Response(DebtPlanStatusSerializer({"plan": plan}).data)
+
+    @extend_schema(responses=DebtPlanStatusSerializer)
+    def get(self, request):
+        return self._respond(request)
+
+    @extend_schema(request=FollowDebtPlanSerializer, responses=DebtPlanStatusSerializer)
+    def post(self, request):
+        from . import closing
+
+        serializer = FollowDebtPlanSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        with transaction.atomic():
+            closing.follow_debt_plan(request, **serializer.validated_data)
+        return self._respond(request)
+
+    @extend_schema(request=None, responses=DebtPlanStatusSerializer)
+    def patch(self, request):
+        """Pasa el pago extra programado a la siguiente deuda."""
+        from . import closing
+
+        closing.retarget_debt_plan(request.workspace, request.user)
+        return self._respond(request)
+
+    @extend_schema(responses=DebtPlanStatusSerializer)
+    def delete(self, request):
+        """Deja el plan y quita su pago extra programado. Lo ya pagado queda."""
+        from . import closing
+
+        with transaction.atomic():
+            closing.leave_debt_plan(request.workspace, request.user)
+        return self._respond(request)
+
+
 class EmergencyWalletSerializer(serializers.Serializer):
     id = serializers.UUIDField()
     name = serializers.CharField()
     balance = _Money()
+    is_emergency_fund = serializers.BooleanField()
 
 
 class EmergencyFundSerializer(serializers.Serializer):
@@ -698,6 +846,110 @@ class MonthForecastView(_BaseReportView):
 
         data = planning.month_forecast(request.workspace, request.user)
         return Response(MonthForecastSerializer(data).data)
+
+
+class CashEventSerializer(serializers.Serializer):
+    date = serializers.DateField()
+    kind = serializers.CharField()
+    description = serializers.CharField()
+    # Negativo si sale.
+    amount = _Money()
+    # El próximo pago de una tarjeta que todavía no corta.
+    estimated = serializers.BooleanField()
+
+
+class DailyPointSerializer(serializers.Serializer):
+    date = serializers.DateField()
+    balance = _Money()
+    events = CashEventSerializer(many=True)
+
+
+class DailyBalanceSerializer(serializers.Serializer):
+    base_currency = serializers.CharField()
+    start_balance = _Money()
+    # null sin una semana de historial.
+    daily_pace = _Money(allow_null=True)
+    days = DailyPointSerializer(many=True)
+    lowest = DailyPointSerializer()
+    first_negative = serializers.DateField(allow_null=True)
+    next_income = CashEventSerializer(allow_null=True)
+
+
+class DailyBalanceView(_BaseReportView):
+    """Con cuánto se termina cada uno de los próximos 30 días en las cuentas de gasto."""
+
+    @extend_schema(responses=DailyBalanceSerializer)
+    def get(self, request):
+        from . import cashplan
+
+        data = cashplan.daily_balance(request.workspace, request.user)
+        return Response(DailyBalanceSerializer(data).data)
+
+
+class IncomePartSerializer(serializers.Serializer):
+    wallet = serializers.UUIDField()
+    name = serializers.CharField()
+    kind = serializers.ChoiceField(choices=["debt", "savings"])
+    amount = _Money()
+    # Lo que pedía el plan, aunque no alcance.
+    wanted = _Money()
+
+
+class SplitIncomeSerializer(serializers.Serializer):
+    base_currency = serializers.CharField()
+    amount = _Money()
+    until = serializers.DateField()
+    days = serializers.IntegerField()
+    next_income = serializers.DateField(allow_null=True)
+    bills = CashEventSerializer(many=True)
+    bills_total = _Money()
+    shortfall = _Money()
+    transfers = IncomePartSerializer(many=True)
+    free = _Money()
+
+
+class SplitIncomeInputSerializer(serializers.Serializer):
+    amount = serializers.DecimalField(max_digits=14, decimal_places=2, min_value=Decimal("0.01"))
+
+
+class ApplySplitSerializer(serializers.Serializer):
+    from_wallet = serializers.UUIDField()
+    transfers = TransferPartSerializer(many=True, allow_empty=False, max_length=30)
+
+
+class AppliedSplitSerializer(serializers.Serializer):
+    created = serializers.IntegerField()
+
+
+class SplitIncomeView(_BaseReportView):
+    """Cómo repartir un ingreso. GET propone; POST crea las transferencias, todas o ninguna."""
+
+    @extend_schema(
+        parameters=[OpenApiParameter("amount", str, required=True, description="Moneda base")],
+        responses=SplitIncomeSerializer,
+    )
+    def get(self, request):
+        from . import cashplan
+
+        params = SplitIncomeInputSerializer(data=request.query_params)
+        params.is_valid(raise_exception=True)
+        data = cashplan.split_income(
+            request.workspace, request.user, params.validated_data["amount"]
+        )
+        return Response(SplitIncomeSerializer(data).data)
+
+    @extend_schema(request=ApplySplitSerializer, responses=AppliedSplitSerializer)
+    def post(self, request):
+        serializer = ApplySplitSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        with transaction.atomic():
+            for part in data["transfers"]:
+                _create_transfer(
+                    request, data["from_wallet"], part["to_wallet"], part["amount"],
+                    "Reparto del ingreso",
+                )
+        return Response({"created": len(data["transfers"])}, status=201)
 
 
 class SavingsPlanSerializer(serializers.Serializer):

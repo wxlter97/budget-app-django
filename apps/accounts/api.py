@@ -99,6 +99,7 @@ class WalletSerializer(serializers.ModelSerializer):
             "goal_amount",
             "goal_date",
             "monthly_contribution",
+            "is_emergency_fund",
             "savings_interest_rate",
             "savings_interest_rate_period",
             "savings_interest_compounding",

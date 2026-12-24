@@ -467,6 +467,21 @@ class CategoryBudget(BaseModel):
         return f"{self.category} {self.period_start.isoformat()}: {self.amount}"
 
 
+class ProvisionMove(BaseModel):
+    """Lo que `transaction` se llevó a ahorro de lo acumulado de `category`, para no
+    volver a contarlo al recalcular (ver `apps.reports.provisions`)."""
+
+    category = models.ForeignKey(Category, on_delete=models.CASCADE, related_name="provision_moves")
+    transaction = models.ForeignKey(
+        Transaction, on_delete=models.CASCADE, related_name="provision_moves"
+    )
+    amount = models.DecimalField(max_digits=14, decimal_places=2)
+    date = models.DateField()
+
+    def __str__(self):
+        return f"{self.category}: {self.amount}"
+
+
 class CategoryProvision(BaseModel):
     """
     Acumulado de sobrante de una categoria que rueda mes a mes en vez de

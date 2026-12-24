@@ -8,6 +8,7 @@ from collections import defaultdict
 from decimal import Decimal
 
 from dateutil.relativedelta import relativedelta
+from django.db import transaction as db_transaction
 from django.db.models import Case, F, Q, When
 from django.utils import timezone
 
@@ -189,12 +190,16 @@ def budget_vs_actual(workspace, user, period_start):
     # ya acumulado queda guardado pero no cuenta ni se muestra.
     provisions = {}
     if workspace.rollover_surplus:
+        from .provisions import provisions_at
+
+        accumulates = set(
+            Category.objects.filter(
+                workspace=workspace, rollover_surplus=True, is_savings=False
+            ).values_list("id", flat=True)
+        )
         provisions = {
-            p.category_id: p.accumulated_amount
-            for p in CategoryProvision.objects.filter(
-                category__workspace=workspace, category__rollover_surplus=True,
-                category__is_savings=False,
-            )
+            c: amount for c, amount in provisions_at(workspace, period_start).items()
+            if c in accumulates
         }
 
     cat_ids = set(budgets) | set(spent)
@@ -603,26 +608,32 @@ def close_previous_budget_period(workspace=None, as_of=None):
     closed = []
 
     for ws in workspaces:
-        current_start = periods.period_start(today, ws.budget_period, ws.week_start_day)
-        last_ended = periods.previous_period_start(
-            current_start, ws.budget_period, ws.week_start_day
-        )
+        # Dos cierres a la vez (la tarea diaria y alguien desde la app) sumarían el mismo
+        # sobrante dos veces: el segundo espera y ve que ya está hecho.
+        with db_transaction.atomic():
+            ws.budget_period_closed_through = (
+                Workspace.objects.select_for_update().get(pk=ws.pk).budget_period_closed_through
+            )
+            current_start = periods.period_start(today, ws.budget_period, ws.week_start_day)
+            last_ended = periods.previous_period_start(
+                current_start, ws.budget_period, ws.week_start_day
+            )
 
-        if ws.budget_period_closed_through is not None:
-            cursor = periods.next_period_start(ws.budget_period_closed_through, ws.budget_period)
-        else:
-            cursor = last_ended  # primera corrida: no reconstruye historial previo
+            if ws.budget_period_closed_through is not None:
+                cursor = periods.next_period_start(ws.budget_period_closed_through, ws.budget_period)
+            else:
+                cursor = last_ended  # primera corrida: no reconstruye historial previo
 
-        n = 0
-        while cursor <= last_ended and n < _MAX_CATCHUP_PERIODS:
-            _rollover_budget_period(ws, cursor)
-            cursor = periods.next_period_start(cursor, ws.budget_period)
-            n += 1
+            n = 0
+            while cursor <= last_ended and n < _MAX_CATCHUP_PERIODS:
+                _rollover_budget_period(ws, cursor)
+                cursor = periods.next_period_start(cursor, ws.budget_period)
+                n += 1
 
-        if n > 0:
-            ws.budget_period_closed_through = last_ended
-            ws.save(update_fields=["budget_period_closed_through", "updated_at"])
-            closed.append(str(ws.id))
+            if n > 0:
+                ws.budget_period_closed_through = last_ended
+                ws.save(update_fields=["budget_period_closed_through", "updated_at"])
+                closed.append(str(ws.id))
 
     return closed
 

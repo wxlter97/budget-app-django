@@ -673,6 +673,30 @@ def _shift_budget(category, delta):
     rows.update(amount=Greatest(F("amount") + delta, Decimal("0")))
 
 
+def reserved_by_category(workspace):
+    """{categoría: lo que se aparta por período}, ya incluido en su presupuesto."""
+    result = {}
+    for category_id, amount in RecurringExpense.objects.filter(
+        workspace=workspace, reserved_amount__gt=0
+    ).values_list("category_id", "reserved_amount"):
+        result[category_id] = result.get(category_id, Decimal("0")) + amount
+    return result
+
+
+def check_reserved(category, period_start, amount):
+    """Bajar el presupuesto por debajo de lo apartado perdería ese dinero sin avisar."""
+    workspace = category.workspace
+    current = periods.period_start(
+        timezone.localdate(), workspace.budget_period, workspace.week_start_day
+    )
+    reserved = reserved_by_category(workspace).get(category.id, Decimal("0"))
+    if period_start >= current and amount < reserved:
+        raise ValidationError({
+            "amount": f"En {category.name} estás apartando {reserved} por período para un pago. "
+            "Dejá de apartarlo en Pagos fijos si querés bajar de ahí."
+        })
+
+
 def set_reserve(recurring, enabled):
     """Empieza o deja de apartar, en cada período, la parte de un pago que no es mensual
     (el seguro, la matrícula). Se junta en lo acumulado de su categoría."""
