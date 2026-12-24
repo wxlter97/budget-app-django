@@ -72,7 +72,7 @@ class ParserUnitTests(TestCase):
         body = (
             "Estimado Cliente: WALTER\n \n"
             "Se ha realizado una compra con su tarjeta adicional de Banco CUSCATLAN "
-            "XXXXXXXXXX9126 por USD 13.00 en UNO SAN FERNANDO AHUA el día "
+            "XXXXXXXXXX2222 por USD 13.00 en UNO SAN FERNANDO AHUA el día "
             "2026-09-11 16:35. Consultas al 22122000."
         )
         parsed = cuscatlan_parse(
