@@ -171,13 +171,22 @@ def ingest_inbound_email(*, to, sender, subject="", text="", workspace=None):
         extracted_date=parsed.date,
         **base,
     )
-    _notify_pending_email_import(log)
+    notify_pending_import(log)
     return log
 
 
-def _notify_pending_email_import(log):
-    """A cualquier miembro del workspace (no hay un dueño único del
-    `EmailImportLog`) -- ver `apps.notifications.services.notify_user`."""
+def visible_import_logs(queryset, workspace, user):
+    """Lo de una cartera privada sólo lo ve su dueño, como sus transacciones."""
+    return queryset.filter(workspace=workspace).filter(
+        Q(wallet__isnull=True)
+        | Q(wallet__visibility=Wallet.VISIBILITY_SHARED)
+        | Q(wallet__owner=user)
+    )
+
+
+def notify_pending_import(log, title="Correo bancario por revisar"):
+    """A cualquier miembro del workspace que pueda ver la cartera (no hay un dueño
+    único del `EmailImportLog`) -- ver `apps.notifications.services.notify_user`."""
     # Import diferido: evita el ciclo apps.email_import <-> apps.notifications.
     from apps.notifications.models import Notification
     from apps.notifications.services import notify_user
@@ -186,11 +195,13 @@ def _notify_pending_email_import(log):
     memberships = Membership.objects.filter(
         workspace=log.workspace, is_deleted=False
     ).select_related("user")
+    if log.wallet and log.wallet.visibility == Wallet.VISIBILITY_PRIVATE:
+        memberships = memberships.filter(user=log.wallet.owner)
     for membership in memberships:
         notify_user(
             membership.user,
             kind=Notification.KIND_EMAIL_IMPORT_PENDING,
-            title="Correo bancario por revisar",
+            title=title,
             body=f"{log.extracted_merchant or log.raw_email_subject or 'Nuevo movimiento'} "
             f"— {log.workspace.name}",
             workspace=log.workspace,

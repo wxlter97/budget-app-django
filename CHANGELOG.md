@@ -10,6 +10,20 @@ de la del frontend (`moneyapp`, que tiene su propio changelog).
 Para "qué falta"/planeamiento ver `ROADMAP.md`. Este archivo es sólo lo que
 ya se envió.
 
+## [1.17.0] - 2026-12-23
+
+### Agregado
+- `quick-add/` acepta una notificación completa (`title` y `text`) y lee de ahí el monto y el
+  comercio, para el disparador «Notificación» de Atajos en iOS 27.
+
+### Cambiado
+- `quick-add/` acepta montos con símbolo o separadores («$1,234.50»).
+- Si no se adivina la categoría, el gasto queda pendiente en Importaciones (202) en vez de
+  responder 400 y perderse.
+
+### Corregido
+- Las importaciones pendientes de una cartera privada las veían los demás miembros.
+
 ## [1.16.1] - 2026-12-23
 
 ### Cambiado

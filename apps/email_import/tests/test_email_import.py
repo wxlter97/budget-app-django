@@ -263,7 +263,7 @@ class BankEmailSchemaTests(APITestCase):
 # ---------------------------------------------------------------------------
 # Centro de notificaciones: confirmar/rechazar resuelve el "correo por
 # revisar" que le llegó a cada miembro del workspace (ver
-# `apps.email_import.services._notify_pending_email_import` y
+# `apps.email_import.services.notify_pending_import` y
 # `apps.email_import.api._resolve_pending_notification`).
 # ---------------------------------------------------------------------------
 class EmailImportNotificationTests(APITestCase):
@@ -289,7 +289,7 @@ class EmailImportNotificationTests(APITestCase):
         self.client.credentials(**{HEADER: str(self.ws.id)})
 
     def _pending_with_notifications(self):
-        from apps.email_import.services import _notify_pending_email_import
+        from apps.email_import.services import notify_pending_import
 
         log = EmailImportLog.objects.create(
             workspace=self.ws, bank_schema=self.schema, wallet=self.wallet,
@@ -297,7 +297,7 @@ class EmailImportNotificationTests(APITestCase):
             extracted_amount="123.45", extracted_merchant="SUPERMERCADO",
             extracted_date=dt.date(2026, 1, 20),
         )
-        _notify_pending_email_import(log)
+        notify_pending_import(log)
         return log
 
     def test_notifies_every_active_member_not_just_the_owner(self):
@@ -366,7 +366,8 @@ class ConfirmManyTests(EmailImportBase):
         private = Wallet.objects.create(
             workspace=self.ws_a, name="De Bob", visibility="private", owner=self.bob
         )
-        self.assertEqual(self.review(self._pending(wallet=private)), "wallet")
+        hidden = self._pending(wallet=private)
+        self.assertEqual(self.client.get(f"{self.URL}{hidden.id}/").status_code, 404)
         Transaction.objects.create(
             wallet=self.account_a, category=self.category_a, amount="123.45", date="2026-01-21"
         )
