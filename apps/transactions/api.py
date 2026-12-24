@@ -11,6 +11,7 @@ from django.db.models.deletion import ProtectedError
 from django.http import FileResponse
 from django.utils import timezone
 from django_filters import rest_framework as filters
+from drf_spectacular.utils import extend_schema
 from rest_framework import serializers
 from rest_framework.decorators import action
 from rest_framework.exceptions import NotFound, ValidationError
@@ -407,10 +408,10 @@ class TagViewSet(WorkspaceScopedViewSet):
         for tag in Tag.objects.filter(workspace=request.workspace):
             agg = visible.filter(tags=tag).aggregate(
                 income=Sum(
-                    Case(When(type=Transaction.TYPE_INCOME, then=F("amount")), default=Decimal("0"), output_field=_MONEY)
+                    Case(When(services.INCOME_Q, then=F("amount")), default=Decimal("0"), output_field=_MONEY)
                 ),
                 expense=Sum(
-                    Case(When(services.EXPENSE_Q, then=F("amount")), default=Decimal("0"), output_field=_MONEY)
+                    Case(When(services.EXPENSE_Q, then=services.NET_AMOUNT), default=Decimal("0"), output_field=_MONEY)
                 ),
                 count=Count("id"),
                 first_date=Min("date"),
@@ -605,6 +606,7 @@ class TransactionSerializer(serializers.ModelSerializer):
             "is_recurring",
             "is_refundable",
             "is_refunded",
+            "refunded_amount",
             "refund_of",
             "refund_transaction_id",
             "savings_flow",
@@ -630,7 +632,7 @@ class TransactionSerializer(serializers.ModelSerializer):
             # `is_refunded` sólo lo pone `services.register_refund` -- ver el
             # hallazgo en `Transaction.is_refunded` (models.py). Antes era
             # editable a mano acá, sin que eso moviera un centavo.
-            "is_refunded", "refund_of",
+            "is_refunded", "refunded_amount", "refund_of",
         )
 
     def get_has_receipt(self, obj) -> bool:
@@ -1015,14 +1017,14 @@ class TransactionFilter(filters.FilterSet):
 
 # Ingresos, gastos y ahorro de un grupo de transacciones, sumados en la base.
 _COUNTED_Q = (
-    Q(type=Transaction.TYPE_INCOME)
+    services.INCOME_Q
     | services.EXPENSE_Q
     | services.SAVINGS_IN_Q
     | services.SAVINGS_OUT_Q
 )
 _MONEY_SUMS = {
-    "income_sum": Sum("amount", filter=Q(type=Transaction.TYPE_INCOME)),
-    "expenses_sum": Sum("amount", filter=services.EXPENSE_Q),
+    "income_sum": Sum("amount", filter=services.INCOME_Q),
+    "expenses_sum": Sum(services.NET_AMOUNT, filter=services.EXPENSE_Q),
     "saved_sum": Sum("amount", filter=services.SAVINGS_IN_Q),
     "withdrawn_sum": Sum("amount", filter=services.SAVINGS_OUT_Q),
 }
@@ -1535,6 +1537,11 @@ class CategoryBudgetSerializer(serializers.ModelSerializer):
         validated_data["workspace"] = self.context["workspace"]
         return super().create(validated_data)
 
+    def update(self, instance, validated_data):
+        if "amount" in validated_data:
+            instance.moved_amount = 0  # El monto elegido a mano reemplaza lo movido.
+        return super().update(instance, validated_data)
+
 
 class SetForwardBudgetSerializer(serializers.Serializer):
     category = serializers.PrimaryKeyRelatedField(queryset=Category.objects.all())
@@ -1542,6 +1549,29 @@ class SetForwardBudgetSerializer(serializers.Serializer):
     # Cualquier fecha dentro del período deseado -- se ajusta al inicio real
     # server-side (ver `CategoryBudgetViewSet.set_forward`).
     period_start = serializers.DateField()
+
+
+class CoverBudgetSerializer(serializers.Serializer):
+    from_category = serializers.PrimaryKeyRelatedField(queryset=Category.objects.all())
+    to_category = serializers.PrimaryKeyRelatedField(queryset=Category.objects.all())
+    amount = serializers.DecimalField(max_digits=14, decimal_places=2, min_value=Decimal("0.01"))
+    period_start = serializers.DateField()
+
+    def validate(self, attrs):
+        workspace = self.context["workspace"]
+        source, target = attrs["from_category"], attrs["to_category"]
+        if source.id == target.id:
+            raise serializers.ValidationError("Elegí dos categorías distintas.")
+        for field in ("from_category", "to_category"):
+            category = attrs[field]
+            if category.workspace_id != workspace.id:
+                raise serializers.ValidationError({field: "La categoría es de otro workspace."})
+            if category.parent_id is None and category.subcategories.filter(is_deleted=False).exists():
+                raise serializers.ValidationError({field: "Elegí una de sus subcategorías."})
+        attrs["period_start"] = periods.period_start(
+            attrs["period_start"], workspace.budget_period, workspace.week_start_day
+        )
+        return attrs
 
 
 # Cuántos períodos hacia adelante puede materializar `set_forward` como
@@ -1588,10 +1618,13 @@ class CategoryBudgetViewSet(WorkspaceScopedViewSet):
         )
 
         current = CategoryBudget.objects.filter(category=category, period_start=start).first()
-        old_amount = current.amount if current else None
+        # Sin lo que se movió con `cover`: eso es de este período y no hace que los
+        # siguientes parezcan personalizados.
+        old_amount = current.amount - current.moved_amount if current else None
         if current:
             current.amount = amount
-            current.save(update_fields=["amount"])
+            current.moved_amount = 0
+            current.save(update_fields=["amount", "moved_amount"])
         else:
             current = CategoryBudget.objects.create(
                 workspace=request.workspace, category=category,
@@ -1619,6 +1652,40 @@ class CategoryBudgetViewSet(WorkspaceScopedViewSet):
         data = CategoryBudgetSerializer(current).data
         data["periods_touched"] = periods_touched
         return Response(data)
+
+    @extend_schema(request=CoverBudgetSerializer, responses=CategoryBudgetSerializer(many=True))
+    @action(detail=False, methods=["post"])
+    def cover(self, request):
+        """Pasa presupuesto de una categoría a otra, sólo en ese período. Deshacerlo
+        es llamarlo al revés."""
+        serializer = CoverBudgetSerializer(
+            data=request.data, context={"workspace": request.workspace}
+        )
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        amount, start = data["amount"], data["period_start"]
+
+        with db_transaction.atomic():
+            budgets = {
+                b.category_id: b
+                for b in CategoryBudget.objects.select_for_update().filter(
+                    category__in=[data["from_category"], data["to_category"]], period_start=start
+                ).order_by("category_id")
+            }
+            source = budgets.get(data["from_category"].id)
+            if source is None or source.amount < amount:
+                raise ValidationError({"amount": "Esa categoría no tiene tanto presupuesto."})
+            target = budgets.get(data["to_category"].id) or CategoryBudget(
+                workspace=request.workspace, category=data["to_category"],
+                period_start=start, amount=Decimal("0"),
+            )
+            source.amount -= amount
+            source.moved_amount -= amount
+            target.amount += amount
+            target.moved_amount += amount
+            source.save()
+            target.save()
+        return Response(CategoryBudgetSerializer([source, target], many=True).data)
 
 
 # ---------------------------------------------------------------------------

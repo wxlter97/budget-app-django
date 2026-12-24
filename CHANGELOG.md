@@ -10,6 +10,25 @@ de la del frontend (`moneyapp`, que tiene su propio changelog).
 Para "qué falta"/planeamiento ver `ROADMAP.md`. Este archivo es sólo lo que
 ya se envió.
 
+## [1.20.0] - 2026-12-24
+
+### Agregado
+- `category-budgets/cover/`: pasa presupuesto de una categoría a otra, sólo en ese período
+  (`moved_amount`). `set-forward/` sigue propagando aunque el período tenga algo movido.
+- `reports/budget/`: `provision` por grupo y en los totales, y `off_budget` (lo gastado fuera de
+  presupuesto).
+- `refunded_amount` en cada transacción. Los respaldos guardan a qué gasto corresponde un reembolso.
+
+### Cambiado
+- Un solo criterio de gasto en reportes, totales, etiquetas y logros: una transferencia con
+  categoría es un gasto en todos lados, no sólo en el presupuesto.
+- Un reembolso ya no es un ingreso: baja el gasto que devuelve, en la fecha de ese gasto.
+- `remaining` incluye lo acumulado de períodos anteriores.
+
+### Corregido
+- Lo acumulado de una categoría sólo crecía: gastar de más no lo bajaba.
+- El aviso de haberse pasado no llegaba si antes había salido el de "casi agotado".
+
 ## [1.19.0] - 2026-12-24
 
 ### Agregado

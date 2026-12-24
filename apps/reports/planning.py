@@ -10,18 +10,17 @@ import datetime as dt
 from decimal import Decimal
 from statistics import median
 
-from django.db.models import Q
 from django.utils import timezone
 
 from apps.accounts.models import Wallet
 from apps.accounts.services import goal_plan, installment_status
 from apps.common import periods
 from apps.transactions.models import Category, InstallmentPurchase, Transaction
-from apps.transactions.services import EXPENSE_Q, visible_transactions
+from apps.transactions.services import EXPENSE_Q, INCOME_Q, NET_AMOUNT, visible_transactions
 from apps.workspaces.currency import convert, get_rate_map
 from apps.workspaces.models import Membership
 
-from .services import _OUTFLOW_Q, budget_vs_actual, savings_net, upcoming_scheduled
+from .services import budget_vs_actual, savings_net, upcoming_scheduled
 
 ZERO = Decimal("0")
 
@@ -62,12 +61,12 @@ def member_spending(workspace, user, year, month):
     qs = (
         visible_transactions(workspace, user)
         .filter(date__gte=start, date__lte=end)
-        .filter(_OUTFLOW_Q)
-        .values("amount", "currency", "created_by_id", "paid_by__member__user_id")
+        .filter(EXPENSE_Q)
+        .values("currency", "created_by_id", "paid_by__member__user_id", net=NET_AMOUNT)
     )
     total = ZERO
     for t in qs:
-        amount = convert(t["amount"], t["currency"], rate_map)
+        amount = convert(t["net"], t["currency"], rate_map)
         if amount is None:
             continue
         who = t["paid_by__member__user_id"] or t["created_by_id"]
@@ -158,10 +157,10 @@ def can_afford(workspace, user, amount, category=None, today=None):
         rate_map = get_rate_map(workspace)
         income = expense = ZERO
         month = visible_transactions(workspace, user).filter(date__gte=start, date__lte=end)
-        for t in month.filter(Q(type=Transaction.TYPE_INCOME) | _OUTFLOW_Q).values(
-            "type", "amount", "currency"
+        for t in month.filter(INCOME_Q | EXPENSE_Q).values(
+            "type", "currency", net=NET_AMOUNT
         ):
-            value = convert(t["amount"], t["currency"], rate_map)
+            value = convert(t["net"], t["currency"], rate_map)
             if value is None:
                 continue
             if t["type"] == Transaction.TYPE_INCOME:
@@ -223,10 +222,10 @@ def weekly_summary(workspace, user, today=None):
         for t in (
             visible_transactions(workspace, user)
             .filter(date__gte=start, date__lte=end)
-            .filter(_OUTFLOW_Q)
-            .values("amount", "currency", "category_id")
+            .filter(EXPENSE_Q)
+            .values("currency", "category_id", net=NET_AMOUNT)
         ):
-            value = convert(t["amount"], t["currency"], rate_map)
+            value = convert(t["net"], t["currency"], rate_map)
             if value is None:
                 continue
             total += value
@@ -295,10 +294,11 @@ def _daily_pace(workspace, user, wallet_ids, rate_map, today):
     if days < PACE_MIN_DAYS:
         return None, 0
     rows = (
-        mine.filter(EXPENSE_Q, date__gte=today - dt.timedelta(days=days), date__lt=today)
+        mine.filter(EXPENSE_Q, type=Transaction.TYPE_EXPENSE, date__gte=today - dt.timedelta(days=days), date__lt=today)
         .filter(counts_toward_budget=True, is_refundable=False, is_recurring=False)
         .exclude(source__in=[Transaction.SOURCE_RECURRING, Transaction.SOURCE_INSTALLMENT])
-        .values_list("amount", "currency")
+        .annotate(net=NET_AMOUNT)
+        .values_list("net", "currency")
     )
     amounts = [a for a in (convert(amount, cur, rate_map) for amount, cur in rows) if a is not None]
     total = sum(amounts, ZERO)

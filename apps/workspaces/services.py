@@ -315,6 +315,7 @@ def export_backup(workspace):
                 "is_recurring": t.is_recurring,
                 "split_group": str(t.split_group) if t.split_group else None,
                 "created_by_username": t.created_by.username if t.created_by_id else None,
+                "refund_of": str(t.refund_of_id) if t.refund_of_id else None,
                 "tags": [str(tag.id) for tag in t.tags.all()],
             }
             for t in transactions
@@ -708,6 +709,18 @@ def import_backup(workspace, data, requesting_user):
             for row in txn_rows
         ]
         Transaction.objects.bulk_create(txns, batch_size=BATCH)
+
+        # Reembolsos: se enlazan cuando ya existe el gasto, y `save()` recalcula cuánto
+        # le devolvieron. Un respaldo viejo no trae `refund_of`.
+        restored = {str(row["id"]) for row in txn_rows}
+        for row in txn_rows:
+            if str(row.get("refund_of")) in restored:
+                refund = Transaction.objects.get(id=row["id"])
+                refund.refund_of_id = row["refund_of"]
+                refund.save(update_fields=["refund_of"])
+                Transaction.objects.filter(id=row["refund_of"]).update(
+                    is_refundable=True, is_refunded=True
+                )
 
         # Etiquetas de transacción: se inserta la tabla intermedia del m2m
         # directo (`.set()` por transacción sería otra consulta por fila).

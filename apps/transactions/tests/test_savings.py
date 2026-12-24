@@ -101,8 +101,8 @@ class SavingsTests(APITestCase):
             )
         self.month()
         report = budget_vs_actual(self.ws, self.user, self.start)
-        self.assertEqual(report["totals"], {"budgeted": 400, "spent": 300, "remaining": 100})
-        self.assertEqual(report["savings"], {"budgeted": 100, "spent": 150, "remaining": -50})
+        self.assertEqual(report["totals"], {"budgeted": 400, "provision": 0, "spent": 300, "remaining": 100})
+        self.assertEqual(report["savings"], {"budgeted": 100, "provision": 0, "spent": 150, "remaining": -50})
         self.assertEqual(
             {g["group_name"]: g["is_savings"] for g in report["groups"]},
             {"Ahorro": True, "Comida": False},

@@ -326,12 +326,23 @@ def notify_budget_thresholds():
             if pct < pref.budget_threshold_pct:
                 continue
 
+            # Pasarse es otro aviso: haber recibido el de "casi" no lo tapa.
             dedupe_key = f"{row['category']}:{period_start.isoformat()}"
-            title = "Presupuesto superado" if pct >= 100 else "Presupuesto casi agotado"
+            over = row["spent"] - budgeted
+            if over > 0:
+                dedupe_key += ":over"
+                title = "Te pasaste del presupuesto"
+                body = (
+                    f"{row['category_name']}: {_fmt_amount(over)} {workspace.base_currency} "
+                    f"de más ({pct:.0f}%) — {workspace.name}"
+                )
+            else:
+                title = "Presupuesto completo" if over == 0 else "Presupuesto casi agotado"
+                body = f"{row['category_name']}: {pct:.0f}% usado — {workspace.name}"
             _notify(
                 user, workspace, NotificationLog.KIND_BUDGET_THRESHOLD, dedupe_key,
                 title=title,
-                body=f"{row['category_name']}: {pct:.0f}% usado — {workspace.name}",
+                body=body,
                 data={
                     "type": NotificationLog.KIND_BUDGET_THRESHOLD,
                     "workspace": str(workspace.id),
