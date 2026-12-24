@@ -15,13 +15,17 @@ llama a :func:`ingest_inbound_email`, que:
 Nunca crea una Transaction: eso solo ocurre al confirmar el log.
 """
 import re
+from datetime import timedelta
 from urllib.parse import urlparse
 
 import requests
 from django.db.models import Q
+from django.utils import timezone
 from django.utils.text import slugify
 
 from apps.accounts.models import Wallet
+from apps.transactions.models import Transaction
+from apps.transactions.services import find_possible_duplicates
 from apps.workspaces.models import Workspace
 
 from .bank_parsers import ParseError, get_parser
@@ -167,12 +171,61 @@ def ingest_inbound_email(*, to, sender, subject="", text="", workspace=None):
         status=EmailImportLog.STATUS_PENDING,
         wallet=wallet,
         extracted_amount=parsed.amount,
+        extracted_currency=parsed.currency,
         extracted_merchant=(parsed.merchant or "")[:255],
         extracted_date=parsed.date,
         **base,
     )
-    notify_pending_import(log)
+    if not _settle_with_shortcut(log):
+        notify_pending_import(log)
     return log
+
+
+def _settle(log, txn):
+    log.status = EmailImportLog.STATUS_CONFIRMED
+    log.resulting_transaction = txn
+    log.save(update_fields=["status", "resulting_transaction", "updated_at"])
+
+
+def _settle_with_shortcut(log):
+    """La compra ya la registró el atajo al pagar: el correo es la misma, no otra por
+    revisar. Cada gasto sólo salda un correo, así que una segunda compra igual sí queda
+    pendiente."""
+    if log.wallet is None or log.is_other_currency:
+        return False
+    txn = find_possible_duplicates(
+        wallet=log.wallet, amount=log.extracted_amount, date=log.extracted_date
+    ).filter(source=Transaction.SOURCE_QUICK_ADD, import_log__isnull=True).last()
+    if txn is None:
+        return False
+    _settle(log, txn)
+    return True
+
+
+def settle_email_with(txn):
+    """Al revés: el correo llegó unos segundos antes que el atajo. Sólo mira los recién
+    llegados, para no saldar uno de otra compra igual."""
+    from apps.notifications.models import Notification
+    from apps.notifications.services import resolve_notifications
+
+    log = next(
+        (
+            log
+            for log in EmailImportLog.objects.filter(
+                workspace=txn.wallet.workspace,
+                wallet=txn.wallet,
+                bank_schema__isnull=False,
+                status=EmailImportLog.STATUS_PENDING,
+                extracted_amount=txn.amount,
+                created_at__gte=timezone.now() - timedelta(minutes=30),
+            ).order_by("created_at")
+            if not log.is_other_currency
+        ),
+        None,
+    )
+    if log is not None:
+        _settle(log, txn)
+        resolve_notifications(Notification.KIND_EMAIL_IMPORT_PENDING, log.id)
 
 
 def visible_import_logs(queryset, workspace, user):

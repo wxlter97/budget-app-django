@@ -53,6 +53,8 @@ class EmailImportLog(BaseModel):
     raw_email_subject = models.CharField(max_length=255, blank=True)
     raw_email_body = models.TextField(blank=True, default="")
     extracted_amount = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True)
+    # Vacía = la de la cartera. Sólo se llena cuando el pago fue en otra moneda.
+    extracted_currency = models.CharField(max_length=3, blank=True, default="")
     extracted_merchant = models.CharField(max_length=255, blank=True)
     extracted_date = models.DateField(null=True, blank=True)
     resulting_transaction = models.OneToOneField(
@@ -65,3 +67,15 @@ class EmailImportLog(BaseModel):
 
     def __str__(self):
         return f"{self.bank_schema}: {self.status}"
+
+    @property
+    def is_from_shortcut(self):
+        """Lo dejó el alta rápida (Atajos). Un correo sin banco reconocido falla, así
+        que una candidata sin banco no vino de un correo."""
+        return self.bank_schema_id is None
+
+    @property
+    def is_other_currency(self):
+        return bool(
+            self.extracted_currency and self.wallet and self.extracted_currency != self.wallet.currency
+        )

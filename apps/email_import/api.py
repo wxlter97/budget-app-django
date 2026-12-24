@@ -84,7 +84,7 @@ class EmailImportLogSerializer(serializers.ModelSerializer):
         model = EmailImportLog
         fields = (
             "id", "status", "bank_schema", "bank_name", "wallet",
-            "raw_email_subject", "extracted_amount", "extracted_merchant",
+            "raw_email_subject", "extracted_amount", "extracted_currency", "extracted_merchant",
             "extracted_date", "resulting_transaction", "error_message",
             "suggested_category", "suggested_category_name", "suggested_by", "needs_review",
             "created_at",
@@ -118,19 +118,22 @@ class EmailImportLogSerializer(serializers.ModelSerializer):
 
     def get_needs_review(self, log) -> str | None:
         """Por qué no se puede confirmar junto con otras: "data" (falta monto o fecha),
-        "wallet", "category" (sin sugerencia clara) o "duplicate". `None` = lista."""
+        "wallet", "currency" (el monto no está en la moneda de la cartera), "duplicate" o
+        "category" (sin sugerencia clara). `None` = lista."""
         if log.status != EmailImportLog.STATUS_PENDING:
             return None
         if log.extracted_amount is None or log.extracted_date is None:
             return "data"
         if not _can_use_wallet(log.wallet, self.context["request"].user):
             return "wallet"
-        if not self._suggestion(log).is_clear:
-            return "category"
+        if log.is_other_currency:
+            return "currency"
         if find_possible_duplicates(
             wallet=log.wallet, amount=log.extracted_amount, date=log.extracted_date
         ).exists():
             return "duplicate"
+        if not self._suggestion(log).is_clear:
+            return "category"
         return None
 
 
@@ -157,6 +160,8 @@ class ConfirmImportSerializer(serializers.Serializer):
     amount = serializers.DecimalField(max_digits=14, decimal_places=2, required=False)
     date = serializers.DateField(required=False)
     description = serializers.CharField(max_length=255, required=False, allow_blank=True)
+    # Registrarla aunque ya haya una igual (quien confirma dice que es otra compra).
+    allow_duplicate = serializers.BooleanField(required=False, default=False)
     # Crea (o cambia) la regla "este comercio siempre va a `category`".
     rule_merchant = serializers.CharField(max_length=100, required=False, allow_blank=True)
 
@@ -198,7 +203,10 @@ class ConfirmManyResultSerializer(serializers.Serializer):
 def _create_transaction(log, user, *, wallet, category, amount, date, description):
     txn = Transaction.objects.create(
         wallet=wallet, category=category, amount=amount, description=description,
-        date=date, created_by=user, source=Transaction.SOURCE_EMAIL_IMPORT,
+        date=date, created_by=user,
+        source=(
+            Transaction.SOURCE_QUICK_ADD if log.is_from_shortcut else Transaction.SOURCE_EMAIL_IMPORT
+        ),
     )
     log.resulting_transaction = txn
     log.wallet = wallet
@@ -206,9 +214,14 @@ def _create_transaction(log, user, *, wallet, category, amount, date, descriptio
     log.save(update_fields=["resulting_transaction", "wallet", "status", "updated_at"])
 
 
-def _require_can_confirm(workspace):
+def _require_can_confirm(workspace, from_shortcut):
     from apps.billing.services import require_feature_for_workspace
     from apps.common.services import require_module_enabled
+
+    # Lo del atajo no pasa por el correo: ni su plan ni su interruptor le aplican.
+    if from_shortcut:
+        require_feature_for_workspace(workspace, "quick_add")
+        return
 
     # El log se crea igual en cualquier plan (ver `ingest_inbound_email`
     # -- así una workspace Free ve lo que se está perdiendo), pero
@@ -256,7 +269,7 @@ class EmailImportLogViewSet(
     @action(detail=True, methods=["post"])
     def confirm(self, request, pk=None):
         log = self.get_object()
-        _require_can_confirm(request.workspace)
+        _require_can_confirm(request.workspace, log.is_from_shortcut)
         if log.status != EmailImportLog.STATUS_PENDING:
             raise ValidationError(f"El registro no está pendiente (status={log.status}).")
 
@@ -276,6 +289,11 @@ class EmailImportLogViewSet(
             merchant=log.extracted_merchant,
         ).category
 
+        if wallet and log.extracted_currency not in ("", wallet.currency) and "amount" not in data:
+            raise ValidationError(
+                {"amount": f"El pago fue en {log.extracted_currency}: poné el monto en {wallet.currency}."}
+            )
+
         missing = [
             name for name, value in (("wallet", wallet), ("amount", amount), ("date", date))
             if value is None
@@ -294,7 +312,7 @@ class EmailImportLogViewSet(
             })
 
         duplicate = find_possible_duplicates(wallet=wallet, amount=amount, date=date).first()
-        if duplicate is not None:
+        if duplicate is not None and not data["allow_duplicate"]:
             return Response(
                 {
                     "error": "duplicate",
@@ -321,11 +339,17 @@ class EmailImportLogViewSet(
         """Confirma de una vez las que no necesitan revisión, con los datos del correo.
         Lo que ya no se puede (otra persona la confirmó, apareció un duplicado, o dos
         del mismo envío son iguales) se devuelve en `skipped`, sin frenar al resto."""
-        _require_can_confirm(request.workspace)
         serializer = ConfirmManySerializer(
             data=request.data, context={"workspace": request.workspace}
         )
         serializer.is_valid(raise_exception=True)
+
+        kinds = EmailImportLog.objects.filter(
+            workspace=request.workspace,
+            id__in=[item["id"] for item in serializer.validated_data["items"]],
+        )
+        for from_shortcut in {log.is_from_shortcut for log in kinds}:
+            _require_can_confirm(request.workspace, from_shortcut)
 
         confirmed, skipped = [], []
         for item in serializer.validated_data["items"]:
@@ -344,6 +368,7 @@ class EmailImportLogViewSet(
                     and log.extracted_amount is not None
                     and log.extracted_date is not None
                     and _can_use_wallet(log.wallet, request.user)
+                    and not log.is_other_currency
                     and not find_possible_duplicates(
                         wallet=log.wallet, amount=log.extracted_amount, date=log.extracted_date
                     ).exists()

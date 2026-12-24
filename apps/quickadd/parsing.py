@@ -20,6 +20,27 @@ _MERCHANT = re.compile(
 )
 
 
+# «$» no dice cuál: es la moneda de la cartera.
+_SYMBOLS = {"€": "EUR", "£": "GBP", "₡": "CRC", "US$": "USD", "MX$": "MXN", "CA$": "CAD"}
+# De una letra: sólo pegados al número («Q50.00»), para no confundirlos con texto.
+_LETTERS = {"Q": "GTQ", "L": "HNL", "C$": "NIO", "R$": "BRL"}
+_LETTER = re.compile(r"(?<![A-Z])(Q|L|C\$|R\$)\.?\s*\d")
+_ISO = re.compile(r"(?<![A-Z])[A-Z]{3}(?![A-Z])")
+
+
+def parse_currency(value):
+    """La moneda que dice un monto («€12», «MX$100», «GTQ 50»), o ``""`` si no lo dice."""
+    text = (value or "").upper()
+    for symbol, code in _SYMBOLS.items():
+        if symbol in text:
+            return code
+    letter = _LETTER.search(text)
+    if letter:
+        return _LETTERS[letter.group(1)]
+    match = _ISO.search(text)
+    return match.group() if match else ""
+
+
 def _to_decimal(number):
     number = number.rstrip(".,")
     if "," in number and "." in number:
@@ -40,6 +61,11 @@ def parse_amount(value):
     """El monto de un campo que sólo trae un monto, o ``None``."""
     match = re.search(_NUMBER, value or "")
     return _to_decimal(match.group()) if match else None
+
+
+def notification_currency(title, text):
+    money = _MONEY.search(text) or _MONEY.search(title)
+    return parse_currency(money.group()) if money else ""
 
 
 def parse_notification(title, text):

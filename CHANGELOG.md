@@ -10,6 +10,29 @@ de la del frontend (`moneyapp`, que tiene su propio changelog).
 Para "qué falta"/planeamiento ver `ROADMAP.md`. Este archivo es sólo lo que
 ya se envió.
 
+## [1.18.0] - 2026-12-24
+
+### Agregado
+- `client_id` en `quick-add/` y `POST /transactions/`: reenviar el mismo gasto devuelve el que
+  ya existe en vez de crear otro. Lo usan los gastos guardados sin conexión.
+- `category_guessed` en las transacciones: la categoría se adivinó con poca certeza y conviene
+  revisarla. Se puede filtrar, y se apaga al guardar con una categoría.
+- `confirm/` acepta `allow_duplicate` para registrar una importación aunque haya otra igual.
+
+### Cambiado
+- `quick-add/`: un gasto que parece repetido queda pendiente en Importaciones (202) en vez de
+  rechazarse con 409. La respuesta trae el motivo en `reason`.
+
+### Corregido
+- `quick-add/` registraba los pagos en otra moneda con el mismo número en la moneda de la
+  cartera (€12 como $12). Ahora quedan pendientes para poner el monto.
+- Lo mismo con los correos bancarios: la moneda del correo se leía y se descartaba.
+- Una compra que llega por el atajo y también por correo ya no queda dos veces: el correo se da
+  por confirmado con el gasto que registró el atajo.
+- Los avisos de BAC de compras rechazadas ya no aparecen como un gasto por confirmar.
+- Los gastos del atajo pendientes no se podían confirmar con la importación por correo apagada
+  o fuera del plan, y al confirmarlos quedaban como «correo».
+
 ## [1.17.0] - 2026-12-23
 
 ### Agregado

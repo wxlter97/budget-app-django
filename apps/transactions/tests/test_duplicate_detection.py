@@ -172,12 +172,13 @@ class QuickAddDuplicateBlockingTests(APITestCase):
             HTTP_AUTHORIZATION=f"Bearer {self.raw_token}",
         )
 
-    def test_second_identical_quickadd_same_day_is_blocked(self):
+    def test_second_identical_quickadd_same_day_is_left_pending(self):
         first = self._post({"amount": "12.50", "merchant": "Starbucks", "category": str(self.restaurants.id)})
         self.assertEqual(first.status_code, status.HTTP_201_CREATED, first.data)
 
         second = self._post({"amount": "12.50", "merchant": "Starbucks", "category": str(self.restaurants.id)})
-        self.assertEqual(second.status_code, status.HTTP_409_CONFLICT, second.data)
+        self.assertEqual(second.status_code, status.HTTP_202_ACCEPTED, second.data)
+        self.assertEqual(second.data["reason"], "duplicate")
         self.assertEqual(Transaction.objects.filter(source=Transaction.SOURCE_QUICK_ADD).count(), 1)
 
     def test_different_amount_is_not_blocked(self):

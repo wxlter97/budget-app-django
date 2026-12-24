@@ -16,7 +16,7 @@ from apps.accounts.models import Wallet
 from apps.billing.models import Plan
 from apps.billing.services import has_feature_for_workspace
 from apps.common.models import ModuleFlag
-from apps.email_import.models import EmailImportLog
+from apps.email_import.models import BankEmailSchema, EmailImportLog
 from apps.loyalty.models import Bank, CardProduct, CategoryType, LoyaltyProgram
 from apps.transactions.models import Category
 from apps.workspaces.models import Membership, Workspace
@@ -162,6 +162,7 @@ class EmailImportGateTests(_WorkspaceGateTestCase):
         )
         self.log = EmailImportLog.objects.create(
             workspace=self.ws, status=EmailImportLog.STATUS_PENDING,
+            bank_schema=BankEmailSchema.objects.create(bank_name="Banco", sender_pattern="banco.test"),
             raw_email_subject="Compra", extracted_amount="10.00",
             extracted_merchant="Tienda", extracted_date="2026-01-15",
         )

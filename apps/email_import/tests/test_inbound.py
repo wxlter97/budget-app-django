@@ -20,9 +20,11 @@ from apps.email_import.models import BankEmailSchema, EmailImportLog
 from apps.email_import.services import (
     WorkspaceNotResolved,
     ingest_inbound_email,
+    settle_email_with,
     resolve_workspace,
 )
 from apps.transactions.models import Category, Transaction
+from apps.transactions.models import Transaction
 from apps.workspaces.models import Membership, Workspace
 
 User = get_user_model()
@@ -125,7 +127,7 @@ class ParserUnitTests(TestCase):
         self.assertEqual(parsed.date, dt.date(2026, 9, 4))
         self.assertEqual(parsed.merchant, "DENNYS RAMBLAS SANT")
         self.assertEqual(parsed.card_last4, "9655")
-        self.assertEqual(parsed.currency, "USD")  # no viene en el correo -- default
+        self.assertEqual(parsed.currency, "")  # no viene en el correo
 
     def test_bac_credomatic_parser_visa(self):
         body = (
@@ -141,6 +143,18 @@ class ParserUnitTests(TestCase):
         self.assertEqual(parsed.date, dt.date(2026, 9, 1))
         self.assertEqual(parsed.merchant, "SELECTOS SAN LUIS")
         self.assertEqual(parsed.card_last4, "0585")
+
+    def test_bac_credomatic_declined_and_long_card_names(self):
+        from apps.email_import.bank_parsers import ParseError
+
+        body = (
+            "Se acaba de realizar una compra con tu tarjeta VISA PLATINUM terminada en 0585\n"
+            "Comercio\nMonto\nSELECTOS\n63.39\n\nFecha y hora\n2026/09/01-18:50:53\n\n"
+            "Tipo de la compra\nEstado\nTarjeta Presente\n"
+        )
+        self.assertEqual(bac_parse("x", body + "Aprobada", "x").card_last4, "0585")
+        with self.assertRaises(ParseError):
+            bac_parse("x", body + "Rechazada", "x")
 
     def test_bac_credomatic_parser_raises_on_garbage(self):
         from apps.email_import.bank_parsers import ParseError
@@ -222,6 +236,38 @@ class IngestServiceTests(TestCase):
         self.assertEqual(log.extracted_date, dt.date(2026, 1, 20))
         self.assertEqual(log.wallet, self.account)
         self.assertEqual(log.bank_schema, self.schema)
+
+    def _shortcut_expense(self, **extra):
+        return Transaction.objects.create(
+            wallet=self.account, amount=Decimal("1234.56"), date="2026-01-20",
+            type=Transaction.TYPE_EXPENSE, source=Transaction.SOURCE_QUICK_ADD, **extra,
+        )
+
+    def _ingest(self):
+        return ingest_inbound_email(
+            to=self._to(), sender="alertas@demobank.com", subject="Alerta", text=DEMO_BODY,
+        )
+
+    def test_email_of_a_purchase_already_registered_by_the_shortcut(self):
+        txn = self._shortcut_expense()
+        first = self._ingest()
+        self.assertEqual(first.status, EmailImportLog.STATUS_CONFIRMED)
+        self.assertEqual(first.resulting_transaction, txn)
+        # Otro correo igual es otra compra: el gasto del atajo ya saldó el primero.
+        self.assertEqual(self._ingest().status, EmailImportLog.STATUS_PENDING)
+
+    def test_email_that_arrives_before_the_shortcut(self):
+        log = self._ingest()
+        txn = self._shortcut_expense()
+        settle_email_with(txn)
+        log.refresh_from_db()
+        self.assertEqual(log.resulting_transaction, txn)
+
+    def test_email_in_another_currency_keeps_it(self):
+        Wallet.objects.filter(id=self.account.id).update(currency="EUR")
+        log = self._ingest()
+        self.assertTrue(log.is_other_currency)
+        self.assertEqual(log.extracted_currency, "USD")
 
     def test_unknown_sender_creates_failed_log(self):
         log = ingest_inbound_email(
