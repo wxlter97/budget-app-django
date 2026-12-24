@@ -16,12 +16,16 @@ from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal
 
 from django.db import transaction as db_transaction
 from django.db.models import Count, F, Q
+from django.db.models.functions import Greatest
 from django.utils import timezone
 from dateutil.relativedelta import relativedelta
 from rest_framework.exceptions import ValidationError
 
+from apps.common import periods
+
 from .models import (
     Category,
+    CategoryBudget,
     MerchantRule,
     Person,
     RecurringExpense,
@@ -627,6 +631,69 @@ def detect_recurring_candidates(workspace, user, months=4, min_occurrences=3):
 
     candidates.sort(key=lambda c: -c["occurrences"])
     return candidates
+
+
+def recurring_per_year(frequency) -> Decimal:
+    """Cuántas veces al año cae un recurrente."""
+    delta = RecurringExpense.FREQUENCY_DELTAS[frequency]
+    if "weeks" in delta:
+        return Decimal(52) / delta["weeks"]
+    return Decimal(12) / (delta.get("months") or 12 * delta["years"])
+
+
+# Cuántos períodos hacia adelante puede materializar `set_forward` como
+# máximo en una sola llamada, para no crear filas indefinidamente si el
+# usuario nunca vuelve a tocar esa categoría -- aprox. 3 años de margen en
+# cada cadencia, no un número fijo de filas (36 meses son ~156 semanas).
+FORWARD_HORIZON_BY_PERIOD = {
+    periods.DAILY: 365 * 3,
+    periods.WEEKLY: 52 * 3,
+    periods.BIWEEKLY: 26 * 3,
+    periods.MONTHLY: 36,
+    periods.YEARLY: 3,
+}
+
+
+def _shift_budget(category, delta):
+    """Suma `delta` al presupuesto de `category`, desde el período actual en adelante."""
+    workspace = category.workspace
+    cadence = workspace.budget_period
+    start = periods.period_start(timezone.localdate(), cadence, workspace.week_start_day)
+    rows = CategoryBudget.objects.filter(category=category, period_start__gte=start)
+    if delta > 0:
+        existing = set(rows.values_list("period_start", flat=True))
+        missing, cursor = [], start
+        for _ in range(FORWARD_HORIZON_BY_PERIOD[cadence] + 1):
+            if cursor not in existing:
+                missing.append(CategoryBudget(
+                    workspace=workspace, category=category, period_start=cursor, amount=0
+                ))
+            cursor = periods.next_period_start(cursor, cadence)
+        CategoryBudget.objects.bulk_create(missing)
+    rows.update(amount=Greatest(F("amount") + delta, Decimal("0")))
+
+
+def set_reserve(recurring, enabled):
+    """Empieza o deja de apartar, en cada período, la parte de un pago que no es mensual
+    (el seguro, la matrícula). Se junta en lo acumulado de su categoría."""
+    from apps.reports.closing import reserve_quota
+    from apps.workspaces.currency import get_rate_map
+
+    with db_transaction.atomic():
+        if recurring.reserved_amount:
+            _shift_budget(recurring.category, -recurring.reserved_amount)
+            recurring.reserved_amount = 0
+        if enabled:
+            category = recurring.category
+            quota = reserve_quota(recurring, get_rate_map(recurring.workspace))
+            if quota is None:
+                raise ValidationError({"detail": "Falta la tasa de cambio de esa moneda."})
+            if not category.rollover_surplus:
+                category.rollover_surplus = True
+                category.save(update_fields=["rollover_surplus", "updated_at"])
+            _shift_budget(category, quota)
+            recurring.reserved_amount = quota
+        recurring.save(update_fields=["reserved_amount", "updated_at"])
 
 
 def dismiss_recurring_suggestion(workspace, category, wallet, amount):

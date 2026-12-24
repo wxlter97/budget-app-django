@@ -10,6 +10,19 @@ de la del frontend (`moneyapp`, que tiene su propio changelog).
 Para "qué falta"/planeamiento ver `ROADMAP.md`. Este archivo es sólo lo que
 ya se envió.
 
+## [1.21.0] - 2026-12-24
+
+### Agregado
+- `reports/period-review/`: cierre de un período, con excesos, sobrantes y presupuesto sugerido
+  según el promedio de los últimos tres.
+- `reports/fixed-costs/`: recurrentes llevados a su costo mensual y anual, y cobros que subieron de
+  precio.
+- `recurring-expenses/{id}/reserve/`: aparta por período la parte de un pago que no es mensual
+  (`reserved_amount`), sumándola al presupuesto de su categoría.
+- `reports/debt-plan/?extra=`: meses, intereses y orden de pago (tasa más alta o deuda más chica
+  primero), contra pagar sólo los mínimos.
+- Avisos `price_increase` y `period_review` (el primer día de un período mensual o anual).
+
 ## [1.20.0] - 2026-12-24
 
 ### Agregado

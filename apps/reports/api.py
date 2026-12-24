@@ -432,6 +432,167 @@ class CanAffordView(_BaseReportView):
         return Response(CanAffordSerializer(data).data)
 
 
+class ReviewItemSerializer(serializers.Serializer):
+    category = serializers.UUIDField()
+    category_name = serializers.CharField(allow_null=True)
+    amount = _Money()
+
+
+class ReviewOverSerializer(ReviewItemSerializer):
+    # En cuántos de los períodos comparados se pasó.
+    times = serializers.IntegerField()
+
+
+class BudgetSuggestionSerializer(serializers.Serializer):
+    category = serializers.UUIDField()
+    category_name = serializers.CharField(allow_null=True)
+    current = _Money()
+    average = _Money()
+    suggested = _Money()
+
+
+class PeriodReviewSerializer(serializers.Serializer):
+    period_start = serializers.DateField()
+    period_end = serializers.DateField()
+    next_start = serializers.DateField()
+    is_closed = serializers.BooleanField()
+    periods_compared = serializers.IntegerField()
+    base_currency = serializers.CharField()
+    income = _Money()
+    expenses = _Money()
+    savings = _Money()
+    net = _Money()
+    previous_expenses = _Money(allow_null=True)
+    budget = BudgetTotalsSerializer()
+    over = ReviewOverSerializer(many=True)
+    surplus = ReviewItemSerializer(many=True)
+    surplus_total = _Money()
+    rollover_surplus = serializers.BooleanField()
+    suggestions = BudgetSuggestionSerializer(many=True)
+
+
+class PeriodReviewView(_BaseReportView):
+    """Cierre guiado de un período (default: el último terminado): en qué te pasaste, qué
+    sobró y qué presupuesto poner en el siguiente."""
+
+    @extend_schema(parameters=[_PERIOD_START], responses=PeriodReviewSerializer)
+    def get(self, request):
+        from . import closing
+
+        start = self.budget_period_start(request) if "period_start" in request.query_params else None
+        data = closing.period_review(request.workspace, request.user, start)
+        return Response(PeriodReviewSerializer(data).data)
+
+
+class FixedCostSerializer(serializers.Serializer):
+    id = serializers.UUIDField()
+    name = serializers.CharField()
+    category = serializers.UUIDField(allow_null=True)
+    category_name = serializers.CharField(allow_null=True)
+    amount = _Money()
+    frequency = serializers.CharField()
+    next_due_date = serializers.DateField()
+    monthly = _Money()
+    yearly = _Money()
+    # Cuánto apartar por período de presupuesto; null si ya se paga así de seguido.
+    reserve = _Money(allow_null=True)
+    # Empezando hoy, lo que faltaría la primera vez que se pague.
+    first_shortfall = _Money(allow_null=True)
+    is_reserved = serializers.BooleanField()
+
+
+class PriceIncreaseSerializer(serializers.Serializer):
+    key = serializers.CharField()
+    name = serializers.CharField()
+    currency = serializers.CharField()
+    old_amount = _Money()
+    new_amount = _Money()
+    date = serializers.DateField()
+    transaction = serializers.UUIDField()
+    recurring = serializers.UUIDField(allow_null=True)
+
+
+class FixedCostsSerializer(serializers.Serializer):
+    base_currency = serializers.CharField()
+    budget_period = serializers.CharField()
+    monthly = _Money()
+    yearly = _Money()
+    items = FixedCostSerializer(many=True)
+    price_increases = PriceIncreaseSerializer(many=True)
+
+
+class FixedCostsView(_BaseReportView):
+    """Suscripciones y pagos fijos: cuánto suman al mes y al año, cuáles subieron de
+    precio y cuánto apartar para los que no son mensuales."""
+
+    @extend_schema(responses=FixedCostsSerializer)
+    def get(self, request):
+        from . import closing
+
+        return Response(
+            FixedCostsSerializer(closing.fixed_costs(request.workspace, request.user)).data
+        )
+
+
+class DebtSerializer(serializers.Serializer):
+    wallet = serializers.UUIDField()
+    name = serializers.CharField()
+    balance = _Money()
+    interest_rate = _Money(allow_null=True)
+    minimum = _Money()
+    # La tarjeta no tiene configurado su mínimo: es una aproximación.
+    minimum_estimated = serializers.BooleanField()
+
+
+class PayoffStepSerializer(serializers.Serializer):
+    wallet = serializers.UUIDField()
+    name = serializers.CharField()
+    month = serializers.IntegerField()
+
+
+class PayoffSerializer(serializers.Serializer):
+    # null: con ese pago no se termina nunca.
+    months = serializers.IntegerField(allow_null=True)
+    interest = _Money(allow_null=True)
+    order = PayoffStepSerializer(many=True)
+
+
+class DebtPlanSerializer(serializers.Serializer):
+    base_currency = serializers.CharField()
+    debts = DebtSerializer(many=True)
+    total = _Money()
+    minimums = _Money()
+    extra = _Money()
+    missing_rate = serializers.BooleanField()
+    minimums_only = PayoffSerializer(allow_null=True)
+    avalanche = PayoffSerializer(allow_null=True)
+    snowball = PayoffSerializer(allow_null=True)
+
+
+class DebtPlanInputSerializer(serializers.Serializer):
+    extra = serializers.DecimalField(
+        max_digits=14, decimal_places=2, min_value=Decimal("0"), required=False,
+        default=Decimal("0"),
+    )
+
+
+class DebtPlanView(_BaseReportView):
+    """Qué deuda pagar primero, en cuánto se termina y cuántos intereses cuesta, pagando
+    los mínimos más `?extra=` al mes."""
+
+    @extend_schema(
+        parameters=[OpenApiParameter("extra", str, description="Monto extra al mes, moneda base")],
+        responses=DebtPlanSerializer,
+    )
+    def get(self, request):
+        from . import closing
+
+        params = DebtPlanInputSerializer(data=request.query_params)
+        params.is_valid(raise_exception=True)
+        data = closing.debt_plan(request.workspace, request.user, params.validated_data["extra"])
+        return Response(DebtPlanSerializer(data).data)
+
+
 class MonthForecastSerializer(serializers.Serializer):
     base_currency = serializers.CharField()
     month_end = serializers.DateField()

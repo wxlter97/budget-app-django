@@ -557,6 +557,11 @@ class RecurringExpense(BaseModel):
     frequency = models.CharField(max_length=16, choices=FREQUENCY_CHOICES, default=FREQUENCY_MONTHLY)
     next_due_date = models.DateField()
     is_active = models.BooleanField(default=True)
+    # Lo que se le sumó al presupuesto de su categoría, por período, para ir juntando este
+    # pago (ver `services.set_reserve`). 0 = no se aparta.
+    reserved_amount = models.DecimalField(
+        max_digits=14, decimal_places=2, default=0, editable=False
+    )
 
     class Meta:
         constraints = [
