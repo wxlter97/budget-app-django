@@ -10,6 +10,13 @@ de la del frontend (`moneyapp`, que tiene su propio changelog).
 Para "qué falta"/planeamiento ver `ROADMAP.md`. Este archivo es sólo lo que
 ya se envió.
 
+## [1.22.0] - 2026-12-24
+
+### Agregado
+- `reports/emergency-fund/`: gasto mensual típico (hasta tres meses cerrados) y los ahorros
+  disponibles.
+- `reports/year-review/?year=`: el año en números, comparado con el mismo tramo del anterior.
+
 ## [1.21.0] - 2026-12-24
 
 ### Agregado

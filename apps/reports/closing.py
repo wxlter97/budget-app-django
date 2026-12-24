@@ -4,6 +4,7 @@ import datetime as dt
 from collections import defaultdict
 from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal
 
+from dateutil.relativedelta import relativedelta
 from django.utils import timezone
 
 from apps.accounts.models import Wallet
@@ -20,7 +21,13 @@ from apps.transactions.services import (
 )
 from apps.workspaces.currency import convert, get_rate_map
 
-from .services import _sum_converted, budget_vs_actual, savings_net
+from .services import (
+    _sum_converted,
+    budget_vs_actual,
+    monthly_cashflow,
+    savings_net,
+    spending_by_category,
+)
 
 ZERO = Decimal("0")
 CENT = Decimal("0.01")
@@ -427,3 +434,120 @@ def debt_plan(workspace, user, extra=ZERO):
     result["avalanche"] = simulate_payoff(debts, [d["wallet"] for d in avalanche], budget)
     result["snowball"] = simulate_payoff(debts, [d["wallet"] for d in snowball], budget)
     return result
+
+
+# ---------------------------------------------------------------------------
+# Fondo de emergencia
+# ---------------------------------------------------------------------------
+EMERGENCY_MONTHS = 3
+
+
+def emergency_fund(workspace, user, today=None):
+    """Cuánto se gasta en un mes típico y cuánto hay ahorrado para vivir de eso.
+
+    El promedio sale de los últimos `EMERGENCY_MONTHS` meses cerrados; el actual va a medias
+    y lo bajaría. Qué ahorros cuentan lo decide el cliente: un viaje no es una emergencia."""
+    today = today or timezone.localdate()
+    rate_map = get_rate_map(workspace)
+    first = (
+        visible_transactions(workspace, user).order_by("date").values_list("date", flat=True).first()
+    )
+    last_closed = today.replace(day=1) - relativedelta(months=1)
+    months = 0
+    if first:
+        elapsed = (last_closed.year - first.year) * 12 + last_closed.month - first.month + 1
+        months = max(0, min(EMERGENCY_MONTHS, elapsed))
+    points = (
+        monthly_cashflow(workspace, user, months=months, until=last_closed, rate_map=rate_map)
+        if months else []
+    )
+    wallets = []
+    for wallet in _visible_wallets(workspace, user):
+        if wallet.purpose != Wallet.PURPOSE_SAVINGS or wallet.current_balance <= 0:
+            continue
+        balance = convert(wallet.current_balance, wallet.currency, rate_map)
+        if balance is not None:
+            wallets.append({"id": wallet.id, "name": wallet.name, "balance": balance})
+    wallets.sort(key=lambda w: -w["balance"])
+    return {
+        "base_currency": workspace.base_currency,
+        "months_averaged": months,
+        "monthly_expenses": (
+            (sum((p["expenses"] for p in points), ZERO) / months).quantize(CENT, ROUND_HALF_UP)
+            if months else None
+        ),
+        "wallets": wallets,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Resumen del año
+# ---------------------------------------------------------------------------
+def year_review(workspace, user, year=None, today=None):
+    """El año en números. Si todavía no termina, llega hasta hoy y se compara contra el
+    mismo tramo del anterior."""
+    today = today or timezone.localdate()
+    year = year or today.year
+    end = min(today, dt.date(year, 12, 31))
+    rate_map = get_rate_map(workspace)
+    transactions = visible_transactions(workspace, user)
+
+    def flows(start, until):
+        qs = transactions.filter(date__gte=start, date__lte=until)
+        return _sum_converted(qs.filter(INCOME_Q), rate_map), _sum_converted(qs.filter(EXPENSE_Q), rate_map)
+
+    in_year = transactions.filter(date__gte=dt.date(year, 1, 1), date__lte=end)
+    income, expenses = flows(dt.date(year, 1, 1), end)
+    savings = savings_net(in_year, rate_map)
+    before = (dt.date(year - 1, 1, 1), end - relativedelta(years=1))
+    has_previous = transactions.filter(date__range=before).filter(EXPENSE_Q).exists()
+
+    months = (
+        monthly_cashflow(workspace, user, months=end.month, until=end, rate_map=rate_map)
+        if end.year == year else []
+    )
+    totals = {}
+    for point in months:
+        for row in spending_by_category(workspace, user, year, point["month"], rate_map=rate_map):
+            item = totals.setdefault(row["category"], {**row, "spent": ZERO})
+            item["spent"] += row["spent"]
+
+    biggest = []
+    for txn in in_year.filter(EXPENSE_Q).select_related("merchant", "category"):
+        amount = convert(txn.amount - txn.refunded_amount, txn.currency, rate_map)
+        if amount is not None and amount > 0:
+            biggest.append((amount, txn))
+    biggest.sort(key=lambda pair: -pair[0])
+
+    # El mes en curso va a medias: no compite.
+    closed = [
+        p for p in months
+        if (p["income"] or p["expenses"]) and (year, p["month"]) != (today.year, today.month)
+    ]
+    best = max(closed, key=lambda p: p["net"], default=None)
+    priciest = max(closed, key=lambda p: p["expenses"], default=None)
+    return {
+        "year": year,
+        "until": end,
+        "is_closed": end < today,
+        "base_currency": workspace.base_currency,
+        "income": income,
+        "expenses": expenses,
+        "savings": savings,
+        "net": income - expenses - savings,
+        "previous_expenses": flows(*before)[1] if has_previous else None,
+        "transactions": in_year.count(),
+        "months": months,
+        "best_month": best["month"] if best else None,
+        "priciest_month": priciest["month"] if priciest else None,
+        "categories": sorted(totals.values(), key=lambda c: -c["spent"])[:6],
+        "biggest": [
+            {
+                "id": txn.id,
+                "name": _display_name(txn) or (txn.category.name if txn.category else ""),
+                "date": txn.date,
+                "amount": amount,
+            }
+            for amount, txn in biggest[:3]
+        ],
+    }
